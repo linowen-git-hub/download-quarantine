@@ -35,13 +35,13 @@ Requires Windows. Pick one of two ways.
 
 ### Most people: the packaged program (no Python needed)
 
-1. Download [download-quarantine-windows.zip](https://github.com/owen0055494-code/download-quarantine/releases/latest/download/download-quarantine-windows.zip).
+1. Download [download-quarantine-windows.zip](https://github.com/linowen-git-hub/download-quarantine/releases/latest/download/download-quarantine-windows.zip).
 2. Right-click the zip and choose "Extract All". Keep the whole folder together; do not move `dlq.exe` out on its own.
 3. Double-click `dlq.exe`.
 4. The first time, Windows shows "Windows protected your PC" (the program has no paid code signature): click "More info", then "Run anyway".
 
 **Check that the download was not replaced (recommended):** open PowerShell in the folder holding the zip and run the line below.
-The result must match the SHA-256 on the [Releases page](https://github.com/owen0055494-code/download-quarantine/releases/latest) exactly; if it differs, do not run it.
+The result must match the SHA-256 on the [Releases page](https://github.com/linowen-git-hub/download-quarantine/releases/latest) exactly; if it differs, do not run it.
 
 ```powershell
 Get-FileHash .\download-quarantine-windows.zip -Algorithm SHA256
@@ -52,7 +52,7 @@ Licenses of third-party components inside the exe: [THIRD_PARTY_NOTICES.md](THIR
 ### Python users: the source code
 
 Requires Python 3.10 or later (the result window uses the built-in tkinter). No packages to install.
-On the [project page](https://github.com/owen0055494-code/download-quarantine) choose "Code" then "Download ZIP", extract it and open PowerShell in that folder.
+On the [project page](https://github.com/linowen-git-hub/download-quarantine) choose "Code" then "Download ZIP", extract it and open PowerShell in that folder.
 
 ## Usage
 

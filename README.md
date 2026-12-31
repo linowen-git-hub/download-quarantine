@@ -35,13 +35,13 @@
 
 ### 一般人：下載打包好的程式（不用裝 Python）
 
-1. 下載 [download-quarantine-windows.zip](https://github.com/owen0055494-code/download-quarantine/releases/latest/download/download-quarantine-windows.zip)。
+1. 下載 [download-quarantine-windows.zip](https://github.com/linowen-git-hub/download-quarantine/releases/latest/download/download-quarantine-windows.zip)。
 2. 在 zip 上按右鍵 →「解壓縮全部」。整個資料夾要留在一起，不要只把 `dlq.exe` 搬出來。
 3. 雙擊 `dlq.exe`。
 4. 第一次會跳出藍色的「Windows 已保護您的電腦」（因為程式沒有付費的數位簽章）：按「其他資訊」→「仍要執行」。
 
 **確認下載的檔案沒被換過（建議做）**：在存放 zip 的資料夾開 PowerShell，執行下面這行，
-結果要和 [Releases 頁面](https://github.com/owen0055494-code/download-quarantine/releases/latest) 上寫的 SHA-256 完全一樣；不一樣就不要執行。
+結果要和 [Releases 頁面](https://github.com/linowen-git-hub/download-quarantine/releases/latest) 上寫的 SHA-256 完全一樣；不一樣就不要執行。
 
 ```powershell
 Get-FileHash .\download-quarantine-windows.zip -Algorithm SHA256
@@ -52,7 +52,7 @@ exe 內含的第三方元件授權見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTIC
 ### 會用 Python 的人：下載原始碼
 
 需要 Python 3.10 以上（結果視窗用 Python 內建的 tkinter），不用安裝任何套件。
-在 [專案頁面](https://github.com/owen0055494-code/download-quarantine) 按「Code」→「Download ZIP」，解壓後在那個資料夾開 PowerShell。
+在 [專案頁面](https://github.com/linowen-git-hub/download-quarantine) 按「Code」→「Download ZIP」，解壓後在那個資料夾開 PowerShell。
 
 ## 怎麼用
 

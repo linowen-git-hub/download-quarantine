@@ -26,7 +26,7 @@ HELP = """下載檢疫是做什麼的
 不確定是誰傳的，就不要打開，打電話向對方確認。
 
 專案網址
-https://github.com/owen0055494-code/download-quarantine"""
+https://github.com/linowen-git-hub/download-quarantine"""
 
 
 def set_icon(window, path=ICON):

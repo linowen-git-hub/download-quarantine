@@ -479,7 +479,7 @@ class HomeWindowTests(Base):
         self.assertTrue(self.root.bind("<Escape>"))
 
     def test_help_text(self):
-        for word in ["不是防毒軟體", "密碼", "https://github.com/owen0055494-code/download-quarantine"]:
+        for word in ["不是防毒軟體", "密碼", "https://github.com/linowen-git-hub/download-quarantine"]:
             self.assertIn(word, ui.HELP)
 
     def test_stop_ends_the_watch(self):
