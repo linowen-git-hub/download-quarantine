@@ -142,6 +142,7 @@ python -m unittest -v
 
 | Date | Version | Changes | Not yet |
 |---|---|---|---|
+| 2026-12-31 | unreleased (d519b3b) | Program advice now asks who told you to install it and who the publisher is (no installer guessing); watch mode checks top-level new files and whole new extracted folders, keeps following a new folder for 10 minutes, and rechecks it after a restart or kill; remembers checked files | New exe not built, no Release yet; new files inside pre-existing subfolders are not checked; window mode not tested on a real desktop |
 | 2026-12-31 | v1.1.0 (23abce4) | The watch window can live in the notification area: minimizing and watch-at-sign-in leave only a tray icon; left-click restores, right-click opens or stops watching; falls back to the taskbar if Windows drops the icon | macOS build; code signing; restoring from the icon when run as administrator is untested |
 | 2026-12-31 | v1.0.0 (915ec73) | Downloadable Windows build: double-click window, drag files onto the program to check them, watch at sign-in (checkbox), icon, build script and third-party notices | macOS build; code signing (Windows shows a warning on first launch) |
 | 2026-12-31 | Initial (5d34e5c) | List suspicious files in archives without extracting; open in Windows Sandbox | — |
