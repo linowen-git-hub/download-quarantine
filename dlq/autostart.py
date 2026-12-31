@@ -12,7 +12,7 @@ VALUE = "DownloadQuarantine"
 # 工作管理員把「停用」記在這裡；只讀不寫
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 OLD_TASK = "DownloadQuarantine_Watch"      # tools/register_autostart.ps1 建的排程
-ARGS = "watch --window --minimized"        # 開監看視窗（有停止鈕），縮在工作列
+ARGS = "watch --window --minimized"        # 開監看視窗（有停止鈕），收在通知區
 LIMIT = 260                                # Run 機碼的指令太長會被 Windows 忽略
 LAUNCHER = Path(__file__).resolve().parent.parent / "dlq_gui.pyw"
 

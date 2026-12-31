@@ -658,6 +658,254 @@ class AutostartTests(Base):
             first.communicate("", timeout=20)
 
 
+class FakeTray:
+    """假的通知區圖示：記下呼叫，不在真的工作列上放東西。"""
+
+    def __init__(self, tip, icon, works=True):
+        self.tip, self.works, self.calls, self.pending = tip, works, [], []
+
+    def show(self):
+        self.calls.append("show")
+        return self.works
+
+    def hide(self):
+        self.calls.append("hide")
+
+    def close(self):
+        self.calls.append("close")
+
+    def take(self):
+        events, self.pending = self.pending, []
+        return events
+
+    def foreground(self, hwnd=None):
+        pass
+
+    def exists(self):
+        return self.works
+
+
+class TrayWindowTests(Base):
+    def window(self, works=True, **options):
+        top = tkinter.Toplevel(real_tk(self))
+        fake = lambda tip, icon: FakeTray(tip, icon, works)
+        with mock.patch("dlq.ui.TrayIcon", fake, create=True):
+            window = ui.WatchWindow(self.dir, root=top, **options)
+        return window, top, getattr(window, "tray", None)
+
+    def test_minimized_start_goes_to_tray(self):
+        window, top, tray = self.window(minimized=True)
+        self.assertEqual(top.state(), "withdrawn")
+        self.assertEqual(tray.calls, ["show"])
+        self.assertIn("下載檢疫：監看中", tray.tip)
+        self.assertIn(str(self.dir), tray.tip)
+        window.close()
+        self.assertIn("close", tray.calls)
+
+    def test_minimize_then_restore(self):
+        window, top, tray = self.window()
+        top.deiconify()
+        top.iconify()
+        window.sleep(0)
+        self.assertEqual(top.state(), "withdrawn")
+        self.assertEqual(tray.calls, ["show"])
+        tray.pending = ["open"]
+        window.sleep(0)
+        self.assertEqual(top.state(), "normal")
+        self.assertEqual(tray.calls, ["show", "hide"])
+        window.close()
+
+    def test_menu_has_open_and_stop(self):
+        window, top, tray = self.window(minimized=True)
+        menu = window.menu
+        self.assertEqual([menu.entrycget(i, "label") for i in range(menu.index("end") + 1)],
+                         ["開啟視窗", "停止監看"])
+        with mock.patch.object(menu, "tk_popup") as popup:
+            tray.pending = ["menu"]
+            window.sleep(0)
+        popup.assert_called_once()
+        menu.invoke(1)
+        self.assertTrue(window.stopped)
+        self.assertIn("hide", tray.calls)
+        with self.assertRaises(KeyboardInterrupt):
+            window.sleep(0)
+        window.close()
+
+    def test_lost_icon_returns_to_taskbar(self):
+        window, top, tray = self.window(minimized=True)
+        tray.works = False
+        tray.pending = ["lost"]
+        window.sleep(0)
+        self.assertEqual(top.state(), "iconic")
+        window.close()
+
+    def test_no_tray_stays_on_taskbar(self):
+        window, top, tray = self.window(works=False, minimized=True)
+        window.sleep(0)
+        window.sleep(0)
+        self.assertEqual(top.state(), "iconic")
+        self.assertEqual(tray.calls, ["show"])       # 不會每 50 毫秒一直重試
+        window.close()
+
+
+    def test_hidden_window_without_icon_returns_to_taskbar(self):
+        window, top, tray = self.window(minimized=True)
+        tray.works = False                  # 圖示不知不覺不見了，也沒有任何廣播
+        real = time.monotonic
+        with mock.patch("time.monotonic", lambda: real() + 6):
+            window.sleep(0)
+        self.assertEqual(top.state(), "iconic")
+        self.assertEqual(tray.calls, ["show", "hide"])
+        window.close()
+
+    def test_retry_after_five_seconds(self):
+        window, top, tray = self.window(works=False, minimized=True)
+        tray.works = True
+        window.sleep(0)
+        self.assertEqual(top.state(), "iconic")      # 還沒到 5 秒
+        real = time.monotonic
+        with mock.patch("time.monotonic", lambda: real() + 6):
+            window.sleep(0)
+        self.assertEqual(top.state(), "withdrawn")
+        self.assertEqual(tray.calls, ["show", "show"])
+        window.close()
+
+    def test_menu_open_restores(self):
+        window, top, tray = self.window(minimized=True)
+        window.menu.invoke(0)
+        self.assertEqual(top.state(), "normal")
+        self.assertEqual(tray.calls, ["show", "hide"])
+        window.close()
+
+
+def fake_api(added, there):
+    """假的 Windows 函式：NIM_ADD／NIM_DELETE 回 added，查圖示在不在回 there。"""
+    user32, shell32 = mock.Mock(), mock.Mock()
+    user32.CreateWindowExW.return_value = 4321
+    user32.GetSystemMetrics.return_value = 16
+    user32.LoadImageW.return_value = 99
+    shell32.Shell_NotifyIconW.return_value = added
+    shell32.Shell_NotifyIconGetRect.return_value = 0 if there else -2147467259
+    return mock.patch("dlq.tray._api",
+                      return_value=(user32, shell32, None, None, 0xC000)), user32, shell32
+
+
+class TrayIconTests(Base):
+    def actions(self, shell32):
+        return [c.args[0] for c in shell32.Shell_NotifyIconW.call_args_list]
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_add_says_no_but_icon_is_there(self):
+        patch, _, shell32 = fake_api(added=False, there=True)
+        with patch:
+            from dlq import tray
+            icon = tray.TrayIcon("x", ui.ICON)
+            self.assertTrue(icon.show())
+            icon.close()
+        self.assertEqual(self.actions(shell32), [tray.ADD, tray.DELETE])
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_close_always_deletes(self):
+        patch, _, shell32 = fake_api(added=False, there=False)
+        with patch:
+            from dlq import tray
+            icon = tray.TrayIcon("x", ui.ICON)
+            self.assertFalse(icon.show())
+            icon.close()
+        self.assertEqual(self.actions(shell32), [tray.ADD, tray.DELETE])
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_allows_taskbar_created_from_lower_privilege(self):
+        patch, user32, _ = fake_api(added=True, there=True)
+        with patch:
+            from dlq import tray
+            tray.TrayIcon("x", ui.ICON).close()
+        user32.ChangeWindowMessageFilterEx.assert_called_once_with(4321, 0xC000, 1, None)
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_failed_setup_destroys_the_window(self):
+        patch, user32, _ = fake_api(added=True, there=True)
+        with patch, mock.patch("dlq.tray.clip", side_effect=ValueError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            from dlq import tray
+            icon = tray.TrayIcon("x", ui.ICON)
+            self.assertFalse(icon.show())
+        user32.DestroyWindow.assert_called_once_with(4321)
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_taskbar_created_adds_even_if_not_marked_shown(self):
+        import ctypes
+        from dlq import tray
+        icon = tray.TrayIcon("下載檢疫：測試", ui.ICON)
+        self.addCleanup(icon.close)
+        if not icon.show():
+            self.skipTest("這個環境沒有工作列")
+        icon._notify(tray.DELETE)           # 檔案總管重開：圖示沒了
+        icon.shown = False                  # 而且我們記的是「沒放上去」
+        user32 = ctypes.WinDLL("user32")
+        message = user32.RegisterWindowMessageW("TaskbarCreated")
+        user32.SendMessageW(ctypes.c_void_p(icon.hwnd), message, 0, 0)
+        self.assertTrue(icon.shown and icon.exists())
+
+    def test_not_windows_or_ctypes_failure_returns_false(self):
+        from dlq import tray
+        with mock.patch.object(sys, "platform", "linux"):
+            icon = tray.TrayIcon("x", ui.ICON)
+            self.assertFalse(icon.show())
+            icon.hide()
+            icon.close()
+        with mock.patch("dlq.tray._api", side_effect=OSError("壞了")):
+            icon = tray.TrayIcon("x", ui.ICON)
+            self.assertFalse(icon.show())
+            self.assertEqual(icon.take(), [])
+            icon.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_menu_owner_gets_the_foreground(self):
+        """右鍵選單的擁有者是 Tk 的選單視窗，它要在前景，點別處選單才收得起來。"""
+        import ctypes
+        from dlq import tray
+        tkinter.Menu(real_tk(self), tearoff=0)
+        icon = tray.TrayIcon("x", ui.ICON)
+        self.addCleanup(icon.close)
+        with mock.patch.object(tray._api()[0], "SetForegroundWindow") as foreground:
+            icon.foreground()
+        name = ctypes.create_unicode_buffer(64)
+        ctypes.WinDLL("user32").GetClassNameW(ctypes.c_void_p(foreground.call_args.args[0]), name, 64)
+        self.assertEqual(name.value, "MenuWindowClass")
+
+    def test_tip_is_cut_to_fit(self):
+        from dlq import tray
+        cut = tray.clip("檢" * 100 + "\U0001F600" * 100)
+        self.assertLessEqual(len(cut.encode("utf-16-le")) // 2, 127)
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_real_icon_add_and_remove(self):
+        from dlq import tray
+        icon = tray.TrayIcon("下載檢疫：測試", ui.ICON)
+        self.addCleanup(icon.close)
+        if not icon.show():
+            self.skipTest("這個環境沒有工作列")
+        self.assertTrue(icon.exists())
+        icon.hide()
+        self.assertFalse(icon.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "只有 Windows 有通知區")
+    def test_taskbar_created_while_icon_still_there(self):
+        """主螢幕縮放改變時也會廣播 TaskbarCreated，圖示還在，不能當成不見了。"""
+        import ctypes
+        from dlq import tray
+        icon = tray.TrayIcon("下載檢疫：測試", ui.ICON)
+        self.addCleanup(icon.close)
+        if not icon.show():
+            self.skipTest("這個環境沒有工作列")
+        user32 = ctypes.WinDLL("user32")
+        message = user32.RegisterWindowMessageW("TaskbarCreated")
+        user32.SendMessageW(ctypes.c_void_p(icon.hwnd), message, 0, 0)
+        self.assertEqual(icon.take(), [])
+        self.assertTrue(icon.shown and icon.exists())
+
+
 class BeforePackagingTests(Base):
     def quiet(self, argv):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -677,12 +925,6 @@ class BeforePackagingTests(Base):
         window, loop = self.watch_args("--no-dialog")
         window.assert_not_called()
         loop.assert_called_once()
-
-    def test_minimized_window_is_iconic(self):
-        top = tkinter.Toplevel(real_tk(self))
-        window = ui.WatchWindow(self.dir, root=top, minimized=True)
-        self.assertEqual(top.state(), "iconic")
-        window.close()
 
     def test_desktop_comes_from_windows(self):
         env = {"USERPROFILE": str(self.dir)}

@@ -119,7 +119,7 @@ def watch_with_window(folder=None, interval=3, minimized=False):
         folder.mkdir(parents=True, exist_ok=True)
         if not watch.claim(folder):
             ui.show(f"已經在監看「{checker.visible(str(folder))}」了，不用再開一次。\n\n"
-                    "請看工作列上的「下載檢疫：監看中」，要停止就從那個視窗停。", checker.OK)
+                    "請看工作列，或右下角通知區（找不到就按「^」）的「下載檢疫：監看中」，要停止就從那裡停。", checker.OK)
             return True
         try:
             window = ui.WatchWindow(folder, minimized=minimized)
@@ -178,7 +178,7 @@ def main(argv=None):
     w.add_argument("--folder", type=Path, help="預設：桌面的「檢疫區」，或環境變數 DLQ_FOLDER")
     w.add_argument("--interval", type=float, default=3, help="幾秒掃一次")
     w.add_argument("--window", action="store_true", help="開「監看中」視窗（有停止按鈕）")
-    w.add_argument("--minimized", action="store_true", help="搭配 --window：視窗先縮到最小")
+    w.add_argument("--minimized", action="store_true", help="搭配 --window：直接收到右下角通知區")
     sub.add_parser("autostart", help="登入 Windows 時自動監看").add_argument(
         "action", choices=("on", "off", "status"))
     argv = sys.argv[1:] if argv is None else list(argv)

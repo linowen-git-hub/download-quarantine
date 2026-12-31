@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from . import autostart, checker
+from .tray import TrayIcon
 
 ICONS = {0: 0x40, 1: 0x30, 2: 0x10}   # 資訊、警告、錯誤
 TOPMOST = 0x40000 | 0x10000           # 最上層、拉到前景
@@ -189,12 +190,15 @@ def ask_file():
 
 
 class WatchWindow:
-    """監看中的視窗。監看迴圈用 sleep 代替 time.sleep，等待時視窗才能回應。"""
+    """監看中的視窗。監看迴圈用 sleep 代替 time.sleep，等待時視窗才能回應。
+    按最小化會收到右下角通知區；通知區做不到時照舊停在工作列。"""
 
     def __init__(self, folder, root=None, minimized=False):
         import tkinter as tk
 
         self.stopped = False
+        self._retry = 0               # 通知區放不上去時，過一會再試
+        self._verify = 0              # 視窗藏著的時候，下次確認圖示還在的時間
         self.root = root = root or tk.Tk()
         root.title("下載檢疫：監看中")
         root.resizable(False, False)
@@ -205,26 +209,79 @@ class WatchWindow:
         tk.Label(frame, font=(FONT, 12), justify="left", wraplength="315p",   # 點數：跟著螢幕縮放
                  text="把收到的檔案放進下面這個資料夾，就會自動檢查：\n\n"
                       f"{checker.visible(str(folder))}\n\n"
-                      "這個視窗要開著才會監看。可以縮到最小。\n"
+                      "按「最小化」會收到右下角通知區，繼續監看；"
+                      "點一下那裡的圖示就能叫回來（找不到就按「^」）。\n"
                       "要停止：按下面的「停止監看」，或關掉這個視窗。").pack(pady=12)
-        button = _button(frame, "停止監看", self.stop)
+        self.button = button = _button(frame, "停止監看", self.stop)
         button.pack(fill="x")
+        self.menu = tk.Menu(root, tearoff=0)      # 通知區圖示的右鍵選單
+        self.menu.add_command(label="開啟視窗", command=self.restore)
+        self.menu.add_command(label="停止監看", command=self.stop)
+        self.tray = TrayIcon(f"下載檢疫：監看中\n{checker.visible(str(folder))}", ICON)
         root.protocol("WM_DELETE_WINDOW", self.stop)
         root.bind("<Escape>", lambda _: self.stop())
-        if minimized:                 # 開機自動啟動：不打擾，停在工作列
-            root.iconify()
+        if minimized:                 # 開機自動啟動：不打擾，直接進通知區
+            self._to_tray()
         else:
             button.focus_force()
         root.update()
 
+    def _to_tray(self):
+        if self.tray.show():          # 圖示放上去了才藏視窗，不然會叫不回來
+            self.root.withdraw()
+            self._verify = time.monotonic() + 5
+        else:
+            self._to_taskbar()
+
+    def _to_taskbar(self):
+        self.root.iconify()
+        self._retry = time.monotonic() + 5        # 剛登入時工作列可能還沒好
+
+    def restore(self):
+        self._retry = 0
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)     # 拿不到前景權時也要蓋在最上面
+        self.root.attributes("-topmost", False)
+        self.button.focus_force()
+        self.tray.hide()
+
+    def pump(self):
+        """處理通知區的點擊，並把剛被最小化的視窗收進通知區。"""
+        for event in self.tray.take():
+            if self.stopped:
+                return
+            if event == "open":
+                self.restore()
+            elif event == "menu":
+                self.tray.foreground()
+                try:
+                    self.menu.tk_popup(*self.root.winfo_pointerxy())
+                finally:
+                    self.menu.grab_release()
+            elif self.root.state() == "withdrawn":    # 圖示不見又加不回去：回到工作列
+                self._to_taskbar()
+        if self.stopped:
+            return
+        state, now = self.root.state(), time.monotonic()
+        if state == "iconic" and now >= self._retry:
+            self._to_tray()
+        elif state == "withdrawn" and now >= self._verify:
+            self._verify = now + 5    # 視窗藏著、圖示又不見的話，就看不見也停不掉了
+            if not self.tray.exists():
+                self.tray.hide()
+                self._to_taskbar()
+
     def stop(self):
         self.stopped = True
+        self.tray.hide()
         self.root.withdraw()
 
     def sleep(self, seconds):
         end = time.monotonic() + seconds
         while True:
             self.root.update()
+            self.pump()
             if self.stopped:
                 raise KeyboardInterrupt      # watch.watch 原本的停止方式
             if time.monotonic() >= end:
@@ -232,6 +289,7 @@ class WatchWindow:
             time.sleep(0.05)
 
     def close(self):
+        self.tray.close()
         self.root.destroy()
 
 

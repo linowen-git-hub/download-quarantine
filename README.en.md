@@ -63,7 +63,7 @@ Run these in the project folder.
 ```powershell
 python -m dlq check "C:\path\to\file.zip"    # check one file
 python -m dlq watch                          # watch the 檢疫區 folder on your Desktop
-python -m dlq watch --window                 # same, with a window (add --minimized)
+python -m dlq watch --window                 # same, with a window (--minimized: start in the tray)
 python -m dlq watch --folder "D:\inbox"      # watch another folder
 python -m dlq sandbox "C:\path\to\file.zip"  # open in Windows Sandbox
 ```
@@ -72,6 +72,8 @@ python -m dlq sandbox "C:\path\to\file.zip"  # open in Windows Sandbox
 - The watched folder can also be set with the `DLQ_FOLDER` environment variable.
 - `watch` first checks files already in the folder (one combined window), then new ones. Subfolders are not watched. The next file is checked after you close the window.
 - Only one watcher can run per folder. Stop it with the 停止監看 button in the watcher window (or close that window); a watcher started from the command line without a window stops with Ctrl+C or by closing its console window.
+- Minimizing the watcher window sends it to the notification area (bottom right, nothing left on the taskbar) and it keeps watching. Left-click the icon to bring the window back; right-click for 開啟視窗 (open window) and 停止監看 (stop watching). While a result window is open, clicks on the icon take effect after you close it, and a window minimized then moves to the notification area only after that. If the icon cannot be added (for example right after sign-in, before the taskbar is ready), the window stays on the taskbar and retries every 5 seconds.
+- Windows often hides new icons behind the "^" button: click "^" and drag the icon next to the clock to keep it visible (on Windows 11 also under Settings, Personalization, Taskbar, Other system tray icons).
 - The result window has a button (用沙盒開啟) to open the file in the sandbox.
 - `check` exit codes: 0 nothing found, 1 caution, 2 danger, 3 could not run.
 
@@ -89,7 +91,7 @@ Windows Sandbox is a disposable copy of Windows. This tool configures it with no
 
 **Start at sign-in (recommended):** open the small window (double-click `dlq.exe`; from source, `python -m dlq` or `dlq_gui.pyw`) and tick 「登入 Windows 時自動開始監看桌面的檢疫區」; untick to turn it off. If the window says it was disabled in Task Manager, or that the setting is out of date, the box is unticked; press 取消自動監看 to remove it. No administrator rights needed, and it can also be disabled in Task Manager under Startup apps.
 
-- Takes effect at the next sign-in. The watcher window then sits minimized on the taskbar; to stop it, open it and press 停止監看, or close it.
+- Takes effect at the next sign-in. It then shows only as an icon in the notification area (look behind "^" if you don't see it); to stop it, right-click the icon and choose 停止監看, or left-click to open the window first.
 - If you move the folder, the small window says the setting is no longer valid; press 更新設定.
 - Command line: `python -m dlq autostart on`, `off`, `status`.
 - If you used the scheduled-task script below before, run `.\tools\register_autostart.ps1 -Remove` first to avoid two watchers.
