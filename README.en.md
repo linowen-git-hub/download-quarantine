@@ -31,17 +31,39 @@ The interface and messages are in Traditional Chinese only.
 
 ## Install
 
-Requires Windows and Python 3.10 or later (the result window uses the built-in tkinter). No packages to install.
+Requires Windows. Pick one of two ways.
 
+### Most people: the packaged program (no Python needed)
+
+1. Download [download-quarantine-windows.zip](https://github.com/owen0055494-code/download-quarantine/releases/latest/download/download-quarantine-windows.zip).
+2. Right-click the zip and choose "Extract All". Keep the whole folder together; do not move `dlq.exe` out on its own.
+3. Double-click `dlq.exe`.
+4. The first time, Windows shows "Windows protected your PC" (the program has no paid code signature): click "More info", then "Run anyway".
+
+**Check that the download was not replaced (recommended):** open PowerShell in the folder holding the zip and run the line below.
+The result must match the SHA-256 on the [Releases page](https://github.com/owen0055494-code/download-quarantine/releases/latest) exactly; if it differs, do not run it.
+
+```powershell
+Get-FileHash .\download-quarantine-windows.zip -Algorithm SHA256
+```
+
+Licenses of third-party components inside the exe: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Python users: the source code
+
+Requires Python 3.10 or later (the result window uses the built-in tkinter). No packages to install.
 On the [project page](https://github.com/owen0055494-code/download-quarantine) choose "Code" then "Download ZIP", extract it and open PowerShell in that folder.
 
 ## Usage
+
+Easiest: run `python -m dlq` with no arguments (or double-click the packaged program) to get a small window with buttons for checking a file or watching the folder. Passing just file paths (or dragging files onto `dlq.exe`) checks them; several files share one result window.
 
 Run these in the project folder.
 
 ```powershell
 python -m dlq check "C:\path\to\file.zip"    # check one file
 python -m dlq watch                          # watch the 檢疫區 folder on your Desktop
+python -m dlq watch --window                 # same, with a window (add --minimized)
 python -m dlq watch --folder "D:\inbox"      # watch another folder
 python -m dlq sandbox "C:\path\to\file.zip"  # open in Windows Sandbox
 ```
@@ -49,7 +71,7 @@ python -m dlq sandbox "C:\path\to\file.zip"  # open in Windows Sandbox
 - `--no-dialog` prints text only, without a window.
 - The watched folder can also be set with the `DLQ_FOLDER` environment variable.
 - `watch` first checks files already in the folder (one combined window), then new ones. Subfolders are not watched. The next file is checked after you close the window.
-- Only one watcher can run per folder. Stop it with Ctrl+C or by closing its console window.
+- Only one watcher can run per folder. Stop it with the 停止監看 button in the watcher window (or close that window); a watcher started from the command line without a window stops with Ctrl+C or by closing its console window.
 - The result window has a button (用沙盒開啟) to open the file in the sandbox.
 - `check` exit codes: 0 nothing found, 1 caution, 2 danger, 3 could not run.
 
@@ -60,10 +82,19 @@ Windows Sandbox is a disposable copy of Windows. This tool configures it with no
 - It requires Windows Pro or higher (not available on Home). Enable "Windows Sandbox" under "Turn Windows features on or off".
 - Each run copies **that one file** to a new temporary folder (`%TEMP%\dlq\`); the sandbox sees only that copy.
 - The sandbox opens the folder on its desktop. Nothing is run or extracted automatically.
-- Copies and config files are not deleted automatically; you can delete `%TEMP%\dlq\` afterwards.
+- Copies older than one day are removed the next time you open something in the sandbox; to clear them now, delete `%TEMP%\dlq\`.
 - To extract, copy the file to the sandbox's own desktop first. Don't bring anything back to your computer.
 
 ## Desktop shortcut and autostart
+
+**Start at sign-in (recommended):** open the small window (double-click `dlq.exe`; from source, `python -m dlq` or `dlq_gui.pyw`) and tick 「登入 Windows 時自動開始監看桌面的檢疫區」; untick to turn it off. If the window says it was disabled in Task Manager, or that the setting is out of date, the box is unticked; press 取消自動監看 to remove it. No administrator rights needed, and it can also be disabled in Task Manager under Startup apps.
+
+- Takes effect at the next sign-in. The watcher window then sits minimized on the taskbar; to stop it, open it and press 停止監看, or close it.
+- If you move the folder, the small window says the setting is no longer valid; press 更新設定.
+- Command line: `python -m dlq autostart on`, `off`, `status`.
+- If you used the scheduled-task script below before, run `.\tools\register_autostart.ps1 -Remove` first to avoid two watchers.
+
+Script-based alternative:
 
 The shortcut and scheduled task remember the project folder's location, so put the folder somewhere permanent first. Neither script needs administrator rights.
 

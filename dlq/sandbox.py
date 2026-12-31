@@ -1,8 +1,11 @@
 """產生 Windows 沙盒設定檔（.wsb）：只給沙盒看一個檔案的副本，關網路、唯讀、關剪貼簿。"""
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -38,11 +41,47 @@ def write_wsb(target, out_dir=None):
     return wsb
 
 
+# 本工具在 %TEMP%\dlq 建的東西：mkdtemp 的資料夾，和同名的設定檔
+OURS = re.compile(r"tmp[a-z0-9_]{8}(\.wsb)?")
+
+
+def _is_link(info):
+    """符號連結或連接點（junction）：指到別的地方，不能跟進去刪。"""
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def clean_old_copies(keep, max_age=24 * 3600):
+    r"""刪掉超過一天的舊副本。只碰 %TEMP%\dlq 底下、本工具命名格式的項目。
+    keep 是這次要開的檔案，它所在的那一份不刪。"""
+    out = Path(tempfile.gettempdir()) / "dlq"
+    keep = Path(keep).resolve()
+    try:
+        if _is_link(out.lstat()):
+            return
+        entries = list(out.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            info = entry.lstat()
+            if (not OURS.fullmatch(entry.name) or _is_link(info)
+                    or time.time() - info.st_mtime < max_age or entry.resolve() in keep.parents):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(entry, ignore_errors=True)   # rmtree 不會跟進裡面的連接點
+            else:
+                entry.unlink()
+        except OSError:
+            pass                                           # 刪不掉就下次再說
+
+
 def open_in_sandbox(target):
     if not SANDBOX_EXE.exists():   # 先檢查，開不了就不要留下檔案副本
         raise FileNotFoundError(
             "這台電腦沒有開啟 Windows 沙盒。到「開啟或關閉 Windows 功能」勾選「Windows 沙盒」"
             "後重新開機（家用版沒有這個功能）。")
+    clean_old_copies(target)
     wsb = write_wsb(target)
     subprocess.Popen([str(SANDBOX_EXE), str(wsb)])
     return wsb

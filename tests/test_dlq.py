@@ -3,7 +3,9 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import tkinter
 import unittest
 import xml.etree.ElementTree as ET
@@ -13,8 +15,26 @@ from unittest import mock
 
 from dlq import __main__ as cli
 from dlq import checker, sandbox, ui, watch
+try:
+    from dlq import autostart
+except ImportError:
+    autostart = None
 
 SEVEN = checker.SEVEN_ZIP
+
+
+def real_tk(test):
+    """建一個藏起來的真 Tk 根視窗。這台環境偶爾讀不到 tk.tcl／init.tcl：重試後仍不行就略過。"""
+    for attempt in range(3):
+        try:
+            root = tkinter.Tk()
+            break
+        except tkinter.TclError as e:
+            if attempt == 2:
+                test.skipTest(f"Tk 起不來（環境問題，不是程式錯誤）：{e}")
+    root.withdraw()
+    test.addCleanup(root.destroy)
+    return root
 
 
 class Base(unittest.TestCase):
@@ -276,9 +296,7 @@ class DisguiseTests(Base):
 class WindowTests(Base):
     def setUp(self):
         super().setUp()
-        self.root = tkinter.Tk()
-        self.root.withdraw()
-        self.addCleanup(self.root.destroy)
+        self.root = real_tk(self)
 
     def test_button_opens_the_file(self):
         opened = []
@@ -387,6 +405,640 @@ class CliAndWatchTests(Base):
     def test_only_one_watcher_per_folder(self):
         self.assertTrue(watch.claim(self.dir))
         self.assertFalse(watch.claim(self.dir))
+
+
+class DoubleClickTests(Base):
+    def test_no_arguments_opens_home_window(self):
+        with mock.patch("dlq.ui.home_window", create=True, return_value=None) as home, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main([]), 0)
+        home.assert_called_once()
+
+    def test_file_only_is_check(self):
+        path = self.zip(["a.exe"])
+        with mock.patch("dlq.ui.result_window") as window, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main([str(path)]), checker.DANGER)
+        self.assertEqual(window.call_args.args[2], [path])
+
+    def test_subcommand_word_is_never_a_file(self):
+        (self.dir / "check").write_bytes(b"x")
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(["check"])
+        finally:
+            os.chdir(cwd)
+
+    def test_missing_single_argument_opens_a_window(self):
+        with mock.patch("dlq.ui.message_box") as box, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([str(self.dir / "no.zip")]), 3)
+        self.assertIn("no.zip", box.call_args.args[0])
+
+    def test_home_check_button_runs_check(self):
+        path = self.zip(["a.exe"])
+        with mock.patch("dlq.ui.home_window", side_effect=["check", "check", None]), \
+                mock.patch("dlq.ui.ask_file", side_effect=[str(path), ""]), \
+                mock.patch("dlq.ui.result_window") as window, \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.main([])
+        window.assert_called_once()
+
+    def test_home_watch_can_start_twice(self):
+        with mock.patch.dict(os.environ, {"DLQ_FOLDER": str(self.dir / "q")}), \
+                mock.patch("dlq.ui.home_window", side_effect=["watch", "watch", None]), \
+                mock.patch("dlq.ui.WatchWindow") as window, \
+                mock.patch("dlq.watch.watch") as loop, \
+                mock.patch("dlq.ui.message_box", side_effect=AssertionError("不該說已經在監看")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.main([])
+        self.assertEqual(loop.call_count, 2)
+        self.assertIs(loop.call_args.kwargs["sleep"], window.return_value.sleep)
+        self.assertEqual(window.return_value.close.call_count, 2)
+
+
+class HomeWindowTests(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("dlq.ui.build_autostart", create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = real_tk(self)
+
+    def test_three_buttons(self):
+        chosen = []
+        buttons = ui.build_home(self.root, chosen.append)
+        self.assertEqual([b.cget("text") for b in buttons],
+                         ["選一個檔案檢查", "開始監看桌面的檢疫區", "說明"])
+        buttons[0].invoke()
+        buttons[1].invoke()
+        self.assertEqual(chosen, ["check", "watch"])
+        for b in buttons:
+            self.assertTrue(b.bind("<Return>"))
+        self.assertTrue(self.root.bind("<Escape>"))
+
+    def test_help_text(self):
+        for word in ["不是防毒軟體", "密碼", "https://github.com/owen0055494-code/download-quarantine"]:
+            self.assertIn(word, ui.HELP)
+
+    def test_stop_ends_the_watch(self):
+        window = ui.WatchWindow(self.dir, root=tkinter.Toplevel(self.root))
+        window.sleep(0)
+        window.stop()
+        with self.assertRaises(KeyboardInterrupt):
+            window.sleep(0)
+        window.close()
+
+    def test_missing_icon_is_harmless(self):
+        ui.set_icon(self.root, self.dir / "none.ico")
+        bad = self.dir / "bad.ico"
+        bad.write_bytes(b"not an icon")
+        ui.set_icon(self.root, bad)
+
+    def test_shipped_icon_loads(self):
+        self.assertTrue(ui.ICON.is_file())
+        window = mock.Mock()
+        ui.set_icon(window)
+        window.iconbitmap.assert_called_once_with(str(ui.ICON))
+
+
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+
+class FakeRegistry:
+    """假的 winreg：測試絕不碰真的登錄檔。只准寫 Run，StartupApproved 只能讀。"""
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, REG_BINARY = "HKCU", 2, 1, 3
+
+    def __init__(self):
+        self.values = {}
+        self.approved = {}
+
+    def OpenKey(self, root, path, reserved=0, access=0):
+        assert root == "HKCU" and path in (RUN, APPROVED), path
+        assert path == RUN or not access, "StartupApproved 只能唯讀"
+        return contextlib.nullcontext(path)
+
+    def CreateKeyEx(self, root, path, reserved=0, access=0):
+        assert path == RUN
+        return self.OpenKey(root, path, reserved, access)
+
+    def QueryValueEx(self, key, name):
+        values = self.values if key == RUN else self.approved
+        if name not in values:
+            raise FileNotFoundError(name)
+        return values[name], self.REG_SZ if key == RUN else self.REG_BINARY
+
+    def SetValueEx(self, key, name, reserved, kind, value):
+        assert key == RUN
+        self.values[name] = value
+
+    def DeleteValue(self, key, name):
+        assert key == RUN
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        del self.values[name]
+
+
+class AutostartTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.registry = FakeRegistry()
+        patcher = mock.patch.dict(sys.modules, {"winreg": self.registry})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return cli.main(["autostart", *args]), out.getvalue()
+
+    def test_on_status_off(self):
+        self.assertIn("關", self.run_cli("status")[1])
+        self.assertEqual(self.run_cli("on")[0], 0)
+        self.assertEqual(list(self.registry.values), ["DownloadQuarantine"])
+        self.assertIn("開", self.run_cli("status")[1])
+        self.assertEqual(self.run_cli("off")[0], 0)
+        self.assertEqual(self.registry.values, {})
+        self.assertEqual(self.run_cli("off")[0], 0)   # 本來就沒開也不算錯
+
+    def test_command_when_packaged(self):
+        exe = r"C:\我的 程式\下載檢疫.exe"
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", exe):
+            self.assertEqual(autostart.command(), f'"{exe}" watch --window --minimized')
+
+    def test_command_from_source(self):
+        python = self.dir / "有 空白" / "python.exe"
+        python.parent.mkdir()
+        python.write_bytes(b"")
+        with mock.patch.object(sys, "executable", str(python)):
+            self.assertTrue(autostart.command().startswith(f'"{python}" "'))
+            python.with_name("pythonw.exe").write_bytes(b"")
+            command = autostart.command()
+        script = Path(cli.__file__).resolve().parent.parent / "dlq_gui.pyw"
+        self.assertEqual(command, f'"{python.with_name("pythonw.exe")}" "{script}" watch --window --minimized')
+        self.assertTrue(script.is_file())
+
+    def test_launcher_works_from_any_folder(self):
+        script = Path(cli.__file__).resolve().parent.parent / "dlq_gui.pyw"
+        path = self.zip(["a.exe"])
+        done = subprocess.run([sys.executable, str(script), "check", str(path), "--no-dialog"],
+                              cwd=self.dir, capture_output=True)
+        self.assertEqual(done.returncode, checker.DANGER, done.stderr)
+        self.assertIn("危險".encode(), done.stdout)
+
+    def test_too_long_command_is_refused(self):
+        with mock.patch("dlq.autostart.command", return_value="x" * 261):
+            code, out = self.run_cli("on")
+        self.assertEqual(code, 3)
+        self.assertIn("太深", out)
+        self.assertEqual(self.registry.values, {})
+
+    def test_legacy_task_is_only_queried(self):
+        with mock.patch("dlq.autostart.subprocess.run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(autostart.legacy_task())
+            run.return_value.returncode = 1
+            autostart.legacy_task.cache_clear()
+            self.assertFalse(autostart.legacy_task())
+            autostart.legacy_task.cache_clear()
+        self.assertEqual(run.call_args.args[0][1:], ["/query", "/tn", "DownloadQuarantine_Watch"])
+
+    def test_not_windows(self):
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(sys.modules, {"winreg": None}):
+            code, out = self.run_cli("status")
+            self.assertIsNone(ui.build_autostart(None))
+        self.assertEqual(code, 3)
+        self.assertIn("目前只支援 Windows", out)
+
+    def checkbox(self, legacy=False):
+        root = real_tk(self)
+        with mock.patch("dlq.autostart.legacy_task", return_value=legacy):
+            box = ui.build_autostart(root)
+        texts = [w.cget("text") for w in root.winfo_children()]
+        return box, texts
+
+    def test_checkbox_shows_and_changes_state(self):
+        box, texts = self.checkbox()
+        self.assertIn("登入 Windows 時自動開始監看桌面的檢疫區", texts)
+        self.assertFalse(autostart.enabled())
+        box.invoke()
+        self.assertTrue(autostart.enabled())
+        box.invoke()
+        self.assertFalse(autostart.enabled())
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        box, _ = self.checkbox()
+        self.assertEqual(box.getvar(box.cget("variable")), 1)
+
+    def test_checkbox_failure_goes_back(self):
+        box, _ = self.checkbox()
+        with mock.patch("dlq.autostart.set_enabled", side_effect=OSError("不給寫")), \
+                mock.patch("dlq.ui.message_box") as message:
+            box.invoke()
+        self.assertIn("不給寫", message.call_args.args[0])
+        self.assertEqual(box.getvar(box.cget("variable")), 0)
+
+    def test_old_task_hint(self):
+        self.assertTrue(any("register_autostart.ps1 -Remove" in t for t in self.checkbox(True)[1]))
+        self.assertFalse(any("register_autostart.ps1" in t for t in self.checkbox(False)[1]))
+
+    def test_second_process_cannot_watch_same_folder(self):
+        code = ("import sys; from dlq import watch; print(watch.claim(sys.argv[1]), flush=True); "
+                "sys.stdin.read()")
+        repo = Path(cli.__file__).resolve().parent.parent
+        first = subprocess.Popen([sys.executable, "-c", code, str(self.dir)], cwd=repo,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(first.stdout.readline().strip(), "True")
+            with mock.patch("dlq.watch.watch") as loop, contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["watch", "--folder", str(self.dir), "--no-dialog"])
+            loop.assert_not_called()
+        finally:
+            first.communicate("", timeout=20)
+
+
+class BeforePackagingTests(Base):
+    def quiet(self, argv):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return cli.main(argv)
+
+    def watch_args(self, *extra):
+        with mock.patch("dlq.ui.WatchWindow") as window, mock.patch("dlq.watch.watch") as loop:
+            self.quiet(["watch", "--folder", str(self.dir), *extra])
+        return window, loop
+
+    def test_watch_window_minimized(self):
+        window, loop = self.watch_args("--window", "--minimized")
+        window.assert_called_once_with(self.dir, minimized=True)
+        self.assertIs(loop.call_args.kwargs["sleep"], window.return_value.sleep)
+
+    def test_plain_watch_has_no_window(self):
+        window, loop = self.watch_args("--no-dialog")
+        window.assert_not_called()
+        loop.assert_called_once()
+
+    def test_minimized_window_is_iconic(self):
+        top = tkinter.Toplevel(real_tk(self))
+        window = ui.WatchWindow(self.dir, root=top, minimized=True)
+        self.assertEqual(top.state(), "iconic")
+        window.close()
+
+    def test_desktop_comes_from_windows(self):
+        env = {"USERPROFILE": str(self.dir)}
+        with mock.patch.dict(os.environ, env), mock.patch("dlq.__main__.known_desktop",
+                                                           create=True, return_value=r"D:\OneDrive\桌面"):
+            os.environ.pop("DLQ_FOLDER", None)
+            self.assertEqual(cli.default_folder(), Path(r"D:\OneDrive\桌面") / "檢疫區")
+            os.environ["DLQ_FOLDER"] = str(self.dir / "q")
+            self.assertEqual(cli.default_folder(), self.dir / "q")
+
+    def test_desktop_falls_back_to_userprofile(self):
+        with mock.patch.dict(os.environ, {"USERPROFILE": str(self.dir)}), \
+                mock.patch("dlq.__main__.known_desktop", create=True, side_effect=OSError):
+            os.environ.pop("DLQ_FOLDER", None)
+            self.assertEqual(cli.default_folder(), self.dir / "Desktop" / "檢疫區")
+
+    def test_known_desktop_exists(self):
+        self.assertTrue(Path(cli.known_desktop()).is_dir())
+
+    def test_drop_several_files(self):
+        paths = [self.zip(["a.txt"], "乾淨.zip"), self.zip(["a.exe"], "壞的.zip")]
+        with mock.patch("dlq.ui.result_window") as window:
+            self.assertEqual(self.quiet([str(p) for p in paths]), checker.DANGER)
+        window.assert_called_once()
+        text, _, targets = window.call_args.args[:3]
+        self.assertTrue(text.startswith("2 個檔案的檢查結果"), text)
+        self.assertEqual([p.name for p in targets], ["壞的.zip", "乾淨.zip"])
+
+    def test_drop_folder(self):
+        with mock.patch("dlq.ui.message_box") as box, mock.patch("dlq.ui.result_window") as window:
+            self.assertEqual(self.quiet([str(self.dir)]), 3)
+        self.assertIn("請拖檔案，不要拖資料夾", box.call_args.args[0])
+        window.assert_not_called()
+
+    def test_drop_folder_and_file(self):
+        path = self.zip(["a.exe"])
+        (self.dir / "sub").mkdir()
+        with mock.patch("dlq.ui.message_box") as box, mock.patch("dlq.ui.result_window") as window:
+            self.assertEqual(self.quiet([str(self.dir / "sub"), str(path)]), checker.DANGER)
+        box.assert_called_once()
+        self.assertEqual(window.call_args.args[2], [path])
+
+    def test_result_buttons_are_big_and_take_enter(self):
+        root = real_tk(self)
+        ui.build_window(root, "x", 2, [Path("a.zip")], print)
+        bar = [w for w in root.winfo_children() if w.winfo_class() == "Frame"
+               and any(c.winfo_class() == "Button" for c in w.winfo_children())][0]
+        buttons = [c for c in bar.winfo_children() if c.winfo_class() == "Button"]
+        self.assertEqual(len(buttons), 2)
+        for b in buttons:
+            self.assertTrue(b.bind("<Return>"), b.cget("text"))
+            self.assertGreaterEqual(b.winfo_reqheight(), 44, b.cget("text"))
+
+    def test_dpi_is_set_at_start_and_failure_is_ignored(self):
+        with mock.patch("dlq.ui.dpi_aware", create=True) as dpi:
+            self.quiet(["check", str(self.zip(["a.txt"])), "--no-dialog"])
+        dpi.assert_called_once()
+        with mock.patch("ctypes.windll") as windll:
+            windll.shcore.SetProcessDpiAwareness.side_effect = OSError
+            ui.dpi_aware()
+
+    def test_tk_failure_is_a_skip_not_an_error(self):
+        result = unittest.TestResult()
+        with mock.patch("tkinter.Tk", side_effect=tkinter.TclError("找不到 tk.tcl")):
+            HomeWindowTests("test_shipped_icon_loads").run(result)
+        self.assertEqual((len(result.errors), len(result.skipped)), (0, 1))
+
+
+class ReviewFixTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.registry = FakeRegistry()
+        patcher = mock.patch.dict(sys.modules, {"winreg": self.registry})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        if hasattr(getattr(autostart, "legacy_task", None), "cache_clear"):
+            autostart.legacy_task.cache_clear()
+
+    def quiet(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return cli.main(argv), out.getvalue()
+
+    # 1. 自動啟動的真實狀態
+    def test_state_on_off_stale(self):
+        self.assertEqual(autostart.state(), "off")
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        self.assertEqual(autostart.state(), "on")
+        self.registry.values["DownloadQuarantine"] = r'"D:\舊位置\dlq.exe" watch'
+        self.assertEqual(autostart.state(), "stale")
+        self.assertFalse(autostart.enabled())
+
+    def test_state_stale_when_target_is_gone(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        with mock.patch("dlq.autostart.LAUNCHER", self.dir / "沒有.pyw"):
+            self.registry.values["DownloadQuarantine"] = autostart.command()
+            self.assertEqual(autostart.state(), "stale")
+
+    def test_state_disabled_in_task_manager(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        for first, expected in [(2, "on"), (6, "on"), (3, "disabled"), (7, "disabled")]:
+            with self.subTest(first=first):
+                self.registry.approved["DownloadQuarantine"] = bytes([first]) + bytes(11)
+                self.assertEqual(autostart.state(), expected)
+        self.assertIn("已在工作管理員停用", self.quiet(["autostart", "status"])[1])
+
+    def section(self):
+        root = real_tk(self)
+        with mock.patch("dlq.autostart.legacy_task", return_value=False):
+            box = ui.build_autostart(root)
+        labels = lambda: " ".join(w.cget("text") for w in root.winfo_children()
+                                  if w.winfo_manager())
+        return root, box, labels
+
+    def test_window_says_disabled(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        self.registry.approved["DownloadQuarantine"] = bytes([3]) + bytes(11)
+        _, box, labels = self.section()
+        self.assertEqual(box.getvar(box.cget("variable")), 0)
+        self.assertIn("已在工作管理員停用，請到工作管理員「啟動應用程式」重新啟用", labels())
+        box.invoke()      # 勾了也還是停用：不能顯示成已開啟
+        self.assertEqual(box.getvar(box.cget("variable")), 0)
+
+    def test_window_offers_update_when_stale(self):
+        self.registry.values["DownloadQuarantine"] = "old"
+        root, box, labels = self.section()
+        self.assertIn("自動監看設定已失效", labels())
+        [update] = [w for w in root.winfo_children()
+                    if w.winfo_class() == "Button" and w.cget("text") == "更新設定"]
+        update.invoke()
+        self.assertEqual(self.registry.values["DownloadQuarantine"], autostart.command())
+        self.assertEqual(box.getvar(box.cget("variable")), 1)
+        self.assertNotIn("已失效", labels())
+
+    # 2. 拖放
+    def test_drop_lists_what_cannot_be_checked(self):
+        good = self.zip(["a.exe"])
+        (self.dir / "夾").mkdir()
+        args = [str(self.dir / "不見了\u202e.zip"), str(good), str(self.dir / "夾"), ""]
+        with mock.patch("dlq.ui.message_box") as box, mock.patch("dlq.ui.result_window") as window:
+            self.assertEqual(self.quiet(args)[0], checker.DANGER)
+        text = box.call_args.args[0]
+        for word in ["找不到", "不見了[隱藏字元].zip", "請拖檔案，不要拖資料夾", "夾", "空的"]:
+            self.assertIn(word, text)
+        self.assertNotIn("\u202e", text)
+        self.assertEqual(window.call_args.args[2], [good])
+
+    def test_drop_with_no_dialog_flag(self):
+        good = self.zip(["a.exe"])
+        with mock.patch("dlq.ui.message_box", side_effect=AssertionError), \
+                mock.patch("dlq.ui.result_window", side_effect=AssertionError):
+            for argv in ([str(good), "--no-dialog"], ["--no-dialog", str(good), str(self.dir / "無")]):
+                code, out = self.quiet(argv)
+                self.assertEqual(code, checker.DANGER, out)
+                self.assertIn("假" if False else "危險", out)
+
+    def test_help_still_goes_to_argparse(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.quiet(["--help"])
+        self.assertEqual(stop.exception.code, 0)
+
+    # 3. 例外不能無聲結束
+    def watch_fails(self, error):
+        with mock.patch("dlq.ui.WatchWindow"), mock.patch("dlq.watch.watch", side_effect=error), \
+                mock.patch("dlq.ui.message_box") as box:
+            code = self.quiet(["watch", "--window", "--folder", str(self.dir)])[0]
+        self.assertEqual(code, 3)
+        return box.call_args.args[0]
+
+    def test_watch_window_error_is_shown(self):
+        self.assertIn("監看已停止：TclError", self.watch_fails(tkinter.TclError("x")))
+        self.assertIn("監看已停止：RuntimeError", self.watch_fails(RuntimeError("x")))
+
+    def test_home_errors_are_shown(self):
+        with mock.patch("dlq.ui.home_window", side_effect=["check", None]), \
+                mock.patch("dlq.ui.ask_file", side_effect=tkinter.TclError("x")), \
+                mock.patch("dlq.ui.message_box") as box:
+            self.assertEqual(self.quiet([])[0], 0)
+        self.assertIn("TclError", box.call_args.args[0])
+        with mock.patch("dlq.ui.home_window", side_effect=tkinter.TclError("x")), \
+                mock.patch("dlq.ui.message_box") as box:
+            self.assertEqual(self.quiet([])[0], 3)
+        self.assertIn("TclError", box.call_args.args[0])
+
+    # 4. 同一輪的新檔合併
+    def test_new_files_in_one_round_share_a_window(self):
+        steps = [lambda: (self.zip(["a.exe"], "一.zip"), self.zip(["a.txt"], "二.zip")),
+                 lambda: None, lambda: None]
+
+        def sleep(_):
+            if not steps:
+                raise KeyboardInterrupt
+            steps.pop(0)()
+
+        with mock.patch("dlq.watch.time.sleep", sleep), mock.patch("dlq.ui.result_window") as window:
+            real = watch.watch
+            with mock.patch("dlq.watch.watch",
+                            lambda *a, **k: real(*a, **{**k, "sleep": sleep})):
+                self.quiet(["watch", "--folder", str(self.dir)])
+        window.assert_called_once()
+        self.assertTrue(window.call_args.args[0].startswith("檢疫區新增的 2 個檔案"))
+        self.assertEqual(len(window.call_args.args[2]), 2)
+
+    # 5. 排程查詢只做一次
+    def test_legacy_task_is_cached_and_short(self):
+        with mock.patch("dlq.autostart.subprocess.run") as run:
+            run.return_value.returncode = 1
+            autostart.legacy_task()
+            autostart.legacy_task()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        autostart.legacy_task.cache_clear()
+        with mock.patch("dlq.autostart.subprocess.run",
+                        side_effect=subprocess.TimeoutExpired("x", 5)):
+            self.assertFalse(autostart.legacy_task())
+        autostart.legacy_task.cache_clear()
+
+    # 6. 錯誤訊息裡的名稱
+    def test_sandbox_error_is_made_visible(self):
+        def fail(_):
+            raise OSError("壞\u202e檔")
+
+        root = real_tk(self)
+        button, _ = ui.build_window(root, "x", 2, [Path("a.zip")], fail)
+        with mock.patch("dlq.ui.message_box") as box:
+            button.invoke()
+        self.assertNotIn("\u202e", box.call_args.args[0])
+        with mock.patch("dlq.sandbox.open_in_sandbox", side_effect=OSError("壞\u202e檔")):
+            out = self.quiet(["sandbox", str(self.zip(["a.txt"])), "--no-dialog"])[1]
+        self.assertNotIn("\u202e", out)
+
+    # 7. 清掉舊的沙盒副本
+    def test_old_sandbox_copies_are_removed(self):
+        import _winapi
+        out = self.dir / "dlq"
+        outside = self.dir / "別動"
+        outside.mkdir(parents=True)
+        (outside / "重要.txt").write_text("x")
+        old = time.time() - 2 * 86400
+
+        def make(name, age=old):
+            folder = out / name
+            folder.mkdir(parents=True)
+            (folder / "f").write_bytes(b"x")
+            os.utime(folder, (age, age))
+            return folder
+
+        stale, fresh, other = make("tmpaaaaaaaa"), make("tmpbbbbbbbb", time.time()), make("我的資料")
+        keep = make("tmpcccccccc")
+        wsb = out / "tmpaaaaaaaa.wsb"
+        wsb.write_text("x")
+        os.utime(wsb, (old, old))
+        link = out / "tmpdddddddd"
+        _winapi.CreateJunction(str(outside), str(link))
+        self.addCleanup(lambda: link.exists() and os.rmdir(link))
+        os.utime(outside, (old, old))
+        with mock.patch("dlq.sandbox.tempfile.gettempdir", return_value=str(self.dir)), \
+                mock.patch("dlq.sandbox.SANDBOX_EXE", self.zip([], "fake.exe")), \
+                mock.patch("dlq.sandbox.subprocess.Popen"):
+            sandbox.open_in_sandbox(keep / "f")      # 正在開的那一份不能先被刪掉
+        self.assertFalse(stale.exists())
+        self.assertFalse(wsb.exists())
+        for path in (fresh, other, keep, outside / "重要.txt"):
+            self.assertTrue(path.exists(), path)
+
+    # 8、9. 打包
+    def test_packaging_files(self):
+        repo = Path(cli.__file__).resolve().parent.parent
+        script = (repo / "tools" / "build_exe.ps1").read_text(encoding="utf-8-sig")
+        for word in ["--onedir", "--windowed", "--noupx", "assets/icon;assets/icon",
+                     "PYINSTALLER_CONFIG_DIR", "Get-FileHash", "THIRD_PARTY_NOTICES.md",
+                     "LICENSE", "dlq_gui.pyw"]:
+            self.assertIn(word, script)
+        ignored = (repo / ".gitignore").read_text(encoding="utf-8").split()
+        for word in ["build/", "dist/", "*.spec"]:
+            self.assertIn(word, ignored)
+
+
+class ReleaseFixTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.registry = FakeRegistry()
+        patcher = mock.patch.dict(sys.modules, {"winreg": self.registry})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    section = ReviewFixTests.section
+    quiet = ReviewFixTests.quiet
+
+    def buttons(self, root):
+        return {w.cget("text"): w for w in root.winfo_children()
+                if w.winfo_class() == "Button" and w.winfo_manager()}
+
+    def test_cancel_button_when_disabled_or_stale(self):
+        for value, approved in [(autostart.command(), bytes([3]) + bytes(11)), ("old", None)]:
+            with self.subTest(value=value):
+                self.registry.values["DownloadQuarantine"] = value
+                self.registry.approved = {"DownloadQuarantine": approved} if approved else {}
+                root, _, labels = self.section()
+                self.buttons(root)["取消自動監看"].invoke()
+                self.assertEqual(self.registry.values, {})
+                self.assertEqual(self.buttons(root), {})
+                self.assertNotIn("停用", labels())
+
+    def test_no_cancel_button_when_on_or_off(self):
+        self.assertEqual(self.buttons(self.section()[0]), {})
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        self.assertEqual(self.buttons(self.section()[0]), {})
+
+    def test_stale_text_when_old_copy_still_exists(self):
+        old = self.dir / "舊 位置\u202e"
+        old.mkdir()
+        exe = old / "dlq.exe"
+        exe.write_bytes(b"x")
+        self.registry.values["DownloadQuarantine"] = f'"{exe}" watch'
+        text = self.section()[2]()
+        self.assertIn("自動監看目前指向舊位置的程式", text)
+        self.assertIn(checker.visible(str(exe)), text)
+        self.assertNotIn("\u202e", text)
+        self.assertIn("按「更新設定」改成這一份", text)
+        self.assertNotIn("不會啟動", text)
+
+    def test_stale_text_when_files_are_gone(self):
+        self.registry.values["DownloadQuarantine"] = f'"{self.dir / "沒有.exe"}" watch'
+        text = self.section()[2]()
+        self.assertIn("下次登入不會啟動", text)
+        self.assertNotIn("舊位置的程式", text)
+
+    def test_approved_value_of_wrong_type_means_enabled(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        for value in ["03", 3, None, b""]:
+            with self.subTest(value=value):
+                self.registry.approved["DownloadQuarantine"] = value
+                self.assertEqual(autostart.state(), "on")
+
+    def test_unexpected_errors_do_not_escape(self):
+        with mock.patch("dlq.autostart.state", side_effect=TypeError("x")):
+            code, out = self.quiet(["autostart", "status"])
+            self.assertEqual(code, 3)
+            self.assertIn("TypeError", out)
+            _, box, _ = self.section()
+            self.assertEqual(box.getvar(box.cget("variable")), 0)
+
+    def test_case_difference_is_not_stale(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command().swapcase()
+        self.assertEqual(autostart.state(), "on")
+
+    def test_both_tcl_and_tk_licenses_are_packed(self):
+        repo = Path(cli.__file__).resolve().parent.parent
+        script = (repo / "tools" / "build_exe.ps1").read_text(encoding="utf-8-sig")
+        for word in [r"tcl\tcl8.6\license.terms", "Tcl-license.terms", "Tk-license.terms"]:
+            self.assertIn(word, script)
+        self.assertNotIn("TclTk-license.terms", script)
+        notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        for word in ["Tcl-license.terms", "Tk-license.terms"]:
+            self.assertIn(word, notices)
 
 
 if __name__ == "__main__":

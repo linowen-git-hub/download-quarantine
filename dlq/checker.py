@@ -322,9 +322,9 @@ def report(result, per_reason=3):
     return "\n".join(lines)
 
 
-def summary(results):
+def summary(results, title=None):
     """多個檔案合成一份文字。results 要先依嚴重度排好。"""
-    lines = [f"檢疫區原有 {len(results)} 個檔案的檢查結果"]
+    lines = [title or f"檢疫區原有 {len(results)} 個檔案的檢查結果"]
     for r in results:
         lines += ["", "=" * 30, report(r)]
     return "\n".join(lines)
