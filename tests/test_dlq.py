@@ -19,6 +19,10 @@ try:
     from dlq import autostart
 except ImportError:
     autostart = None
+try:
+    from dlq import settings
+except ImportError:
+    settings = None
 
 SEVEN = checker.SEVEN_ZIP
 
@@ -43,6 +47,11 @@ class Base(unittest.TestCase):
         base.mkdir(exist_ok=True)
         self.dir = Path(tempfile.mkdtemp(prefix="claude_dlq_", dir=base))
         self.addCleanup(shutil.rmtree, self.dir)
+        self.appdata = Path(tempfile.mkdtemp(prefix="claude_dlq_appdata_", dir=base))
+        self.addCleanup(shutil.rmtree, self.appdata, True)
+        env = mock.patch.dict(os.environ, {"APPDATA": str(self.appdata)})
+        env.start()                    # 測試絕不讀寫使用者真的設定檔
+        self.addCleanup(env.stop)
 
     def zip(self, names, filename="t.zip", data=b"fake text", method=zipfile.ZIP_STORED):
         path = self.dir / filename
@@ -470,7 +479,7 @@ class HomeWindowTests(Base):
         chosen = []
         buttons = ui.build_home(self.root, chosen.append)
         self.assertEqual([b.cget("text") for b in buttons],
-                         ["選一個檔案檢查", "開始監看桌面的檢疫區", "說明"])
+                         ["選一個檔案檢查", "開始監看「檢疫區」", "說明"])
         buttons[0].invoke()
         buttons[1].invoke()
         self.assertEqual(chosen, ["check", "watch"])
@@ -621,7 +630,7 @@ class AutostartTests(Base):
 
     def test_checkbox_shows_and_changes_state(self):
         box, texts = self.checkbox()
-        self.assertIn("登入 Windows 時自動開始監看桌面的檢疫區", texts)
+        self.assertIn("登入 Windows 時自動開始監看「檢疫區」", texts)
         self.assertFalse(autostart.enabled())
         box.invoke()
         self.assertTrue(autostart.enabled())
@@ -683,6 +692,9 @@ class FakeTray:
 
     def exists(self):
         return self.works
+
+    def set_tip(self, tip):
+        self.tip = tip
 
 
 class TrayWindowTests(Base):
@@ -1125,7 +1137,7 @@ class ReviewFixTests(Base):
                             lambda *a, **k: real(*a, **{**k, "sleep": sleep})):
                 self.quiet(["watch", "--folder", str(self.dir)])
         window.assert_called_once()
-        self.assertTrue(window.call_args.args[0].startswith("檢疫區新增的 2 個檔案"))
+        self.assertTrue(window.call_args.args[0].startswith(f"{self.dir.name}新增的 2 個檔案"))
         self.assertEqual(len(window.call_args.args[2]), 2)
 
     # 5. 排程查詢只做一次
@@ -1281,6 +1293,839 @@ class ReleaseFixTests(Base):
         notices = (repo / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         for word in ["Tcl-license.terms", "Tk-license.terms"]:
             self.assertIn(word, notices)
+
+
+class ProgramAdviceTests(Base):
+    OLD = "不確定是誰傳的，就直接刪掉，並向傳的人用電話確認。"
+    NEW = ("這個壓縮檔裡有程式，本工具無法判斷它是不是正常軟體。"
+           "如果是別人傳來的，或是別人（客服、IT 部門、銀行、廠商）叫你去下載安裝的"
+           "——不管說是發票、文件、會議軟體還是更新程式——"
+           "都直接刪掉，用你原本就有的電話號碼打給對方確認，不要用訊息裡給的號碼。"
+           "只有你自己本來就打算裝這個軟體，而且是從書籤或你本來就知道的官方網址下載的，"
+           "才考慮使用；不要從搜尋結果點進去下載，有沒有標「贊助」都一樣。"
+           "安裝時出現「不明的發行者」就取消；發行者顯示正確也不代表安全。"
+           "不確定，就刪掉。")
+    PACKAGE = ["dlq.exe", "_internal\\libssl-3.dll", "_internal\\base_library.zip"]
+
+    def assertAdvice(self, path, new):
+        r = checker.check(path)
+        text = checker.report(r)
+        self.assertEqual(text.splitlines()[-1], self.NEW if new else self.OLD, r.findings)
+        return r
+
+    def test_release_like_package(self):
+        r = self.assertAdvice(self.zip(self.PACKAGE), True)
+        self.assertEqual(r.level, checker.DANGER)
+
+    def test_program_types(self):
+        for ext in ["exe", "EXE", "msi", "msix", "msixbundle", "appx", "appxbundle", "dll"]:
+            with self.subTest(ext=ext):
+                self.assertAdvice(self.zip(["setup." + ext]), True)
+
+    def test_outer_file_must_be_archive(self):
+        single = self.dir / "setup.exe"
+        single.write_bytes(b"MZ fake")
+        self.assertAdvice(single, False)
+        for filename in ["發票.exe", "發票.docx", "照片.jpg"]:
+            with self.subTest(filename=filename):
+                path = self.zip(self.PACKAGE, filename=filename)
+                path.write_bytes(b"MZ" + bytes(62) + path.read_bytes())
+                self.assertAdvice(path, False)
+
+    def test_other_reasons_keep_advice(self):
+        for extra in ["a.lnk", "a.js", "a.scr", "a.bat", "a.vbs", "a.hta", "a.ps1", "a.iso",
+                      "invoice.pdf.exe", "報告" + " " * 8 + ".exe", "發票\u202efdp.exe",
+                      "../a.dll", "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/a.exe",
+                      "read\u200bme.txt", "AppData/a.txt", "a:b.txt", "a.docm"]:
+            with self.subTest(extra=extra):
+                self.assertAdvice(self.zip(self.PACKAGE + [extra]), False)
+        with self.subTest(extra="html script"):
+            self.assertAdvice(self.zip(self.PACKAGE + ["a.html"], data=b"<script>x()</script>"), False)
+        with self.subTest(extra="hidden macro"):
+            doc = io.BytesIO()
+            with zipfile.ZipFile(doc, "w") as z:
+                z.writestr("word/vbaProject.bin", "fake")
+            path = self.zip(["setup.exe"])
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr("a.docx", doc.getvalue())
+            self.assertAdvice(path, False)
+        with self.subTest(extra="too many"), mock.patch("dlq.rules.MAX_ENTRIES", 2):
+            self.assertAdvice(self.zip(self.PACKAGE), False)
+
+    def test_invisible_characters(self):
+        for c in ["\u00ad", "\u034f", "\ufe00", "\ufe0f", "\u2061", "\u2064",
+                  "\U000e0000", "\U000e007f"]:
+            with self.subTest(code=hex(ord(c))):
+                r = self.assertAdvice(self.zip([f"發票.pdf{c}.exe"]), False)
+                self.assertFinding(r, checker.CAUTION, "看不見")
+                self.assertIn("發票.pdf[隱藏字元].exe", checker.report(r))
+
+    def test_variation_selector_next_to_dot(self):
+        for name in ["發票.pdf\ufe0f.exe", "發票\ufe0f.pdf.exe", "發票.pdf.\ufe0fexe",
+                     "發票.pdf\ufe0f\ufe0f.exe", "發票.pdf.e\ufe0fxe", "a\ufe00.txt"]:
+            with self.subTest(name=ascii(name)):
+                r = checker.check(self.zip([name]))
+                self.assertFinding(r, checker.CAUTION, "看不見")
+                self.assertIn("[隱藏字元]", checker.report(r))
+
+    def test_emoji_names_are_not_hidden(self):
+        for name in ["\u2764\ufe0f.jpg", "生日\U0001F382\ufe0f快樂.png", "\u00a9\ufe0f.txt",
+                     "\u203c\ufe0f.txt", "\u2139\ufe0f.txt", "1\ufe0f\u20e3.jpg",
+                     "照片\u2764\ufe0f/a.jpg", "Mr. A \u2764\ufe0f"]:
+            with self.subTest(name=ascii(name)):
+                r = checker.check(self.zip([name]))
+                self.assertEqual(r.findings, [])
+                self.assertNotIn("[隱藏字元]", checker.visible(name))
+
+    @unittest.skipUnless(SEVEN.exists(), "沒有 7-Zip")
+    def test_7z_wrapper(self):
+        (self.dir / "setup.exe").write_bytes(b"fake text")
+        path = self.dir / "setup.7z"
+        subprocess.run([str(SEVEN), "a", str(path), "setup.exe"], cwd=self.dir,
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertAdvice(path, True)
+
+    def test_single_disguised_exe(self):
+        self.assertAdvice(self.zip(["invoice.pdf.exe"]), False)
+
+    def test_archive_without_program(self):
+        self.assertAdvice(self.zip(["inner.zip"]), False)
+
+    @unittest.skipUnless(SEVEN.exists(), "沒有 7-Zip")
+    def test_password_keeps_advice(self):
+        for n in ["setup.exe", "a.dll"]:
+            (self.dir / n).write_bytes(b"fake text")
+        path = self.dir / "locked.zip"
+        subprocess.run([str(SEVEN), "a", "-tzip", "-psecret", str(path), "setup.exe", "a.dll"],
+                       cwd=self.dir, check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        r = self.assertAdvice(path, False)
+        self.assertFinding(r, checker.CAUTION, "密碼")
+
+    def test_each_file_in_summary_judged_alone(self):
+        results = [checker.check(self.zip(self.PACKAGE, filename="a.zip")),
+                   checker.check(self.zip(["invoice.pdf.exe"], filename="b.zip"))]
+        lines = checker.summary(results).splitlines()
+        self.assertEqual([x for x in lines if x in (self.OLD, self.NEW)], [self.NEW, self.OLD])
+
+
+def put(path, data=b"x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def run_watch(folder, steps, **callbacks):
+    """每次等待做一步，步驟用完就停。回傳每一輪交出來的檔案（相對路徑）。"""
+    rounds = []
+    rel = lambda p: p.relative_to(folder).as_posix()
+    steps = list(steps)
+
+    def sleep(_):
+        if not steps:
+            raise KeyboardInterrupt
+        steps.pop(0)()
+
+    callbacks.setdefault("on_many", lambda ps: rounds.append([rel(p) for p in ps]))
+    with contextlib.redirect_stdout(io.StringIO()):
+        watch.watch(folder, lambda p: rounds.append([rel(p)]), interval=0, sleep=sleep, **callbacks)
+    return rounds
+
+
+idle = lambda: None
+
+
+class NewItemTests(Base):
+    """只看第一層：新的檔案、新的資料夾（整棵掃一次）。"""
+
+    def test_new_file_after_two_rounds(self):
+        rounds = run_watch(self.dir, [lambda: put(self.dir / "a.exe")])
+        self.assertEqual(rounds, [])                       # 只看到一次，還不確定複製完了
+        rounds = run_watch(self.dir, [idle, idle])
+        self.assertEqual(rounds, [["a.exe"]])
+
+    def test_download_rename_is_caught(self):
+        part = self.dir / "setup.exe.crdownload"
+        rounds = run_watch(self.dir, [lambda: put(part), idle, idle,
+                                      lambda: part.rename(self.dir / "setup.exe"), idle, idle])
+        self.assertEqual(rounds, [["setup.exe"]])
+
+    def test_empty_placeholder_is_not_counted_as_seen(self):    # Firefox 下載中的 0 位元組佔位檔
+        rounds = run_watch(self.dir, [
+            lambda: (put(self.dir / "a.zip", b""), put(self.dir / "a.zip.part")), idle, idle,
+            lambda: os.replace(self.dir / "a.zip.part", self.dir / "a.zip"), idle, idle])
+        self.assertEqual(rounds, [["a.zip"]])
+
+    def test_extracted_folder_is_one_batch_at_any_depth(self):
+        rounds = run_watch(self.dir, [
+            lambda: put(self.dir / "包/說明.txt"),
+            lambda: put(self.dir / "包/1/2/3/4/5/a.exe"),
+            lambda: put(self.dir / "包/1/b.txt"), idle, idle, idle])
+        self.assertEqual(rounds, [["包/1/2/3/4/5/a.exe", "包/1/b.txt", "包/說明.txt"]])
+
+    def test_empty_folder_is_checked_once_something_arrives(self):
+        rounds = run_watch(self.dir, [lambda: (self.dir / "空").mkdir(), idle, idle,
+                                      lambda: put(self.dir / "空/a.exe"), idle, idle])
+        self.assertEqual(rounds, [["空/a.exe"]])
+
+    def test_old_file_and_folder_moved_in_are_checked(self):
+        source = self.dir / "外面"
+        inside = self.dir / "監看"
+        inside.mkdir()
+        for path in (source / "old.exe", source / "舊資料夾/b.exe"):
+            put(path)
+            os.utime(path, (1_000_000, 1_000_000))
+        rounds = run_watch(inside, [
+            lambda: (os.rename(source / "old.exe", inside / "old.exe"),
+                     os.rename(source / "舊資料夾", inside / "舊資料夾")), idle, idle])
+        self.assertEqual(rounds, [["old.exe", "舊資料夾/b.exe"]])
+
+    def test_hidden_system_folder_and_desktop_ini_inside_new_folder(self):
+        def make():
+            put(self.dir / "包/藏/a.exe")
+            put(self.dir / "包/desktop.ini")
+            put(self.dir / "包/x.tmp")
+            __import__("ctypes").windll.kernel32.SetFileAttributesW(str(self.dir / "包/藏"), 0x2 | 0x4)
+
+        self.addCleanup(__import__("ctypes").windll.kernel32.SetFileAttributesW,
+                        str(self.dir / "包/藏"), 0x80)
+        rounds = run_watch(self.dir, [make, idle, idle])
+        self.assertEqual(rounds, [["包/desktop.ini", "包/x.tmp", "包/藏/a.exe"]])
+
+    def test_new_file_in_old_subfolder_is_not_checked(self):
+        put(self.dir / "舊/a.txt")
+        rounds = run_watch(self.dir, [lambda: put(self.dir / "舊/new.exe"), idle, idle, idle])
+        self.assertEqual(rounds, [])
+
+    def test_empty_folder_that_was_already_there_stays_old(self):
+        (self.dir / "舊空夾").mkdir()
+        for existing in (None, lambda ps: None):          # 下載、其他資料夾
+            with self.subTest(existing=existing):
+                shutil.rmtree(self.appdata / "download-quarantine", True)
+                (self.dir / "舊空夾/later.exe").unlink(missing_ok=True)
+                rounds = run_watch(self.dir, [lambda: put(self.dir / "舊空夾/later.exe"), idle, idle],
+                                   on_existing=existing)
+                self.assertEqual(rounds, [])
+
+    def test_deleted_then_same_name_is_checked_again(self):
+        put(self.dir / "a.exe")
+        rounds = run_watch(self.dir, [lambda: (self.dir / "a.exe").unlink(),
+                                      lambda: put(self.dir / "a.exe"), idle, idle])
+        self.assertEqual(rounds, [["a.exe"]])
+
+    def unchecked(self, steps):
+        calls = []
+        rounds = run_watch(self.dir, steps, on_unchecked=lambda files, missed: calls.append(
+            ([p.relative_to(self.dir).as_posix() for p in files],
+             [(p.relative_to(self.dir).as_posix(), why) for p, why in missed])))
+        return rounds, calls
+
+    def test_unopenable_file_in_new_folder_is_listed(self):
+        real = open
+
+        def fake(path, *args, **kwargs):
+            if str(path).endswith("鎖住.exe"):
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch("dlq.watch.open", fake, create=True):
+            _, calls = self.unchecked([
+                lambda: (put(self.dir / "包/a.txt"), put(self.dir / "包/鎖住.exe")), idle, idle])
+        self.assertEqual(calls, [(["包/a.txt"], [("包/鎖住.exe", watch.UNREADABLE)])])
+
+    def test_unreadable_subfolder_is_listed(self):
+        real = os.scandir
+
+        def scandir(path="."):
+            if Path(path).name == "深":
+                raise FileNotFoundError(2, "path too long", str(path))
+            return real(path)
+
+        with mock.patch("os.scandir", scandir):
+            _, calls = self.unchecked([
+                lambda: (put(self.dir / "包/a.txt"), put(self.dir / "包/深/b.exe")), idle, idle])
+        self.assertEqual(calls, [(["包/a.txt"], [("包/深", watch.UNREADABLE)])])
+
+    def test_links_are_listed_not_followed(self):
+        import _winapi
+        inside = self.dir / "監看"
+        inside.mkdir()
+        put(self.dir / "外面/secret.exe")
+        links = [inside / "頂層連結", inside / "包/裡面連結"]
+
+        def make():
+            put(inside / "包/a.txt")
+            for link in links:
+                _winapi.CreateJunction(str(self.dir / "外面"), str(link))
+
+        self.addCleanup(lambda: [os.rmdir(link) for link in links if os.path.lexists(link)])
+        calls = []
+        run_watch(inside, [make, idle, idle], on_unchecked=lambda files, missed: calls.append(
+            ([p.name for p in files], sorted((p.name, why) for p, why in missed))))
+        self.assertEqual(calls, [(["a.txt"], [("裡面連結", watch.LINK), ("頂層連結", watch.LINK)])])
+
+    def test_too_many_files_says_how_many_were_checked(self):
+        with mock.patch("dlq.rules.MAX_ENTRIES", 3):
+            _, calls = self.unchecked([
+                lambda: [put(self.dir / f"包/{i}.txt") for i in range(5)], idle, idle])
+        [(files, missed)] = calls
+        self.assertEqual(len(files), 3)
+        self.assertEqual(missed, [("包", "檔案太多，只檢查了前 3 個")])
+
+
+class SeenTests(Base):
+    def test_files_that_arrived_while_stopped_are_checked(self):
+        put(self.dir / "old.exe")
+        run_watch(self.dir, [idle])
+        put(self.dir / "new.exe")
+        put(self.dir / "新包/b.exe")
+        existing = []
+        rounds = run_watch(self.dir, [idle, idle], on_existing=existing.append)
+        self.assertEqual(rounds, [["new.exe", "新包/b.exe"]])
+        self.assertEqual(existing, [])
+        # 檔案查過就記住了；新資料夾還在追加期間，重啟會再查一次（寧可重複，不能漏）
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [["新包/b.exe"]])
+
+    def test_first_watch_skips_or_checks_existing(self):
+        put(self.dir / "a.exe")
+        put(self.dir / "夾/b.exe")
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [])      # 下載：不檢查
+        shutil.rmtree(self.appdata / "download-quarantine")
+        found = []
+        run_watch(self.dir, [idle, idle],
+                  on_existing=lambda ps: found.append([p.name for p in ps]))
+        self.assertEqual(found, [["a.exe", "b.exe"]])
+
+    def test_stopped_before_showing_is_checked_next_time(self):
+        def stop(_):
+            raise KeyboardInterrupt
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_watch(self.dir, [idle])
+            put(self.dir / "a.exe")
+            steps = [idle, idle]
+            watch.watch(self.dir, stop, interval=0,
+                        sleep=lambda _: steps.pop()() if steps else stop(None))
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [["a.exe"]])
+
+    def test_broken_or_unwritable_seen_file(self):
+        (self.appdata / "download-quarantine").write_bytes(b"not a folder")
+        out = io.StringIO()
+        steps = [lambda: put(self.dir / "a.exe"), idle, lambda: put(self.dir / "b.exe"), idle]
+        seen = []
+
+        def sleep(_):
+            if not steps:
+                raise KeyboardInterrupt
+            steps.pop(0)()
+
+        with contextlib.redirect_stdout(out):
+            watch.watch(self.dir, seen.append, interval=0, sleep=sleep)
+        self.assertEqual([p.name for p in seen], ["a.exe", "b.exe"])
+        self.assertEqual(out.getvalue().count("記不住看過哪些檔案"), 1)
+
+
+class LostFolderTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.inside = self.dir / "監看"
+        self.inside.mkdir()
+
+    def test_lost_and_recovered_are_told_once(self):
+        events = []
+        rounds = run_watch(self.inside, [
+            lambda: self.inside.rename(self.dir / "改名"), idle, idle,
+            lambda: (self.dir / "改名").rename(self.inside),
+            lambda: put(self.inside / "a.exe"), idle, idle], on_lost=events.append)
+        self.assertEqual(events, [True, False])
+        self.assertEqual(rounds, [["a.exe"]])
+
+    def test_window_shows_the_state(self):
+        root = real_tk(self)
+        top = tkinter.Toplevel(root)
+        with mock.patch("dlq.ui.TrayIcon", FakeTray):
+            window = ui.WatchWindow(self.inside, root=top)
+        window.status(True)
+        self.assertIn("沒有在監看", top.title())
+        self.assertIn("沒有在監看", window.tray.tip)
+        window.status(False)
+        self.assertEqual(top.title(), "下載檢疫：監看中")
+        window.close()
+
+    def test_window_says_what_is_checked(self):
+        root = real_tk(self)
+        top = tkinter.Toplevel(root)
+        with mock.patch("dlq.ui.TrayIcon", FakeTray):
+            window = ui.WatchWindow(self.inside, root=top)
+        todo, texts = [top], []
+        while todo:
+            w = todo.pop()
+            todo += w.winfo_children()
+            if w.winfo_class() == "Label":
+                texts.append(w.cget("text"))
+        self.assertIn("放進原本就有的子資料夾裡的不檢查", "".join(texts))
+        window.close()
+
+
+def every(seconds):
+    """假時鐘：每問一次（監看一輪問一次）往後走幾秒。"""
+    now = [0]
+
+    def clock():
+        now[0] += seconds
+        return now[0]
+
+    return clock
+
+
+class FollowUpTests(Base):
+    """新資料夾交出去之後還要繼續看一陣子。"""
+
+    def patch(self, name, value):
+        patcher = mock.patch(f"dlq.watch.{name}", value, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_extraction_that_stalls_then_adds_more(self):
+        self.patch("FOLLOW_GAP", 0)
+        rounds = run_watch(self.dir, [
+            lambda: put(self.dir / "包/說明.txt"), idle, idle, idle, idle, idle,
+            lambda: put(self.dir / "包/裡/evil.exe"), idle, idle, idle])
+        self.assertEqual(rounds, [["包/說明.txt"], ["包/裡/evil.exe"]])
+
+    def test_follow_ups_are_merged_not_flooded(self):
+        steps = [lambda: put(self.dir / "包/0.txt"), idle, idle]
+        for i in (1, 2, 3):
+            steps += [lambda i=i: put(self.dir / f"包/{i}.txt"), idle]
+        rounds = run_watch(self.dir, steps + [idle] * 12, clock=every(3))
+        self.assertEqual(rounds, [["包/0.txt"], ["包/1.txt", "包/2.txt", "包/3.txt"]])
+
+    def test_changed_file_is_checked_again_but_only_for_ten_minutes(self):
+        self.patch("FOLLOW_GAP", 0)
+        rounds = run_watch(self.dir, [
+            lambda: put(self.dir / "包/a.exe"), idle, idle,
+            lambda: put(self.dir / "包/a.exe", b"changed"), idle, idle])
+        self.assertEqual(rounds, [["包/a.exe"], ["包/a.exe"]])
+        shutil.rmtree(self.dir / "包")     # 它還在追加期間，留著的話下一段重啟會重查
+        rounds = run_watch(self.dir, [
+            lambda: put(self.dir / "二/a.exe"), idle, idle] + [idle] * 4 +
+            [lambda: put(self.dir / "二/late.exe"), idle, idle], clock=every(200))
+        self.assertEqual(rounds, [["二/a.exe"]])
+
+    def test_folder_that_keeps_changing_still_gives_the_stable_part(self):
+        log = self.dir / "包/log.txt"
+        steps = [lambda: put(self.dir / "包/a.exe")]
+        steps += [lambda i=i: put(log, b"x" * i) for i in range(1, 40)]
+        rounds = run_watch(self.dir, steps, clock=every(3))
+        self.assertEqual(rounds, [["包/a.exe"]])
+
+    def test_locked_file_is_checked_once_it_opens(self):
+        self.patch("FOLLOW_GAP", 0)
+        real, locked = open, [True]
+
+        def fake(path, *args, **kwargs):
+            if str(path).endswith("鎖.exe") and locked[0]:
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch("dlq.watch.open", fake, create=True):
+            rounds = run_watch(self.dir, [
+                lambda: put(self.dir / "包/鎖.exe"), idle, idle,
+                lambda: locked.__setitem__(0, False), idle, idle],
+                on_unchecked=lambda files, missed: None)
+        self.assertEqual(rounds, [["包/鎖.exe"]])
+
+    def test_stop_while_more_is_pending_rechecks_next_time(self):
+        run_watch(self.dir, [lambda: put(self.dir / "包/a.exe"), idle, idle,
+                             lambda: put(self.dir / "包/b.exe")])
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [["包/a.exe", "包/b.exe"]])
+
+    def test_same_name_replaced_file_is_checked_again(self):
+        put(self.dir / "a.zip", b"old")
+        os.utime(self.dir / "a.zip", (1_000_000, 1_000_000))
+        rounds = run_watch(self.dir, [lambda: put(self.dir / "a.zip", b"new"), idle, idle])
+        self.assertEqual(rounds, [["a.zip"]])
+
+        def replace():                      # 監看停著的時候換掉的也算
+            put(self.dir / "a.zip", b"newer!")
+
+        replace()
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [["a.zip"]])
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [])
+
+    def test_same_name_replaced_folder_is_checked_again(self):
+        run_watch(self.dir, [lambda: put(self.dir / "包/a.exe"), idle, idle])
+        os.rename(self.dir / "包", self.dir.parent / (self.dir.name + "_old"))
+        self.addCleanup(shutil.rmtree, self.dir.parent / (self.dir.name + "_old"))
+        put(self.dir / "包/evil.exe")
+        self.assertEqual(run_watch(self.dir, [idle, idle]), [["包/evil.exe"]])
+
+    def test_first_level_desktop_ini_is_checked(self):
+        rounds = run_watch(self.dir, [lambda: put(self.dir / "desktop.ini"), idle, idle])
+        self.assertEqual(rounds, [["desktop.ini"]])
+
+    def test_too_many_at_once_waits_for_next_round(self):
+        self.patch("MAX_BATCH", 2)
+        notes = []
+        rounds = run_watch(self.dir, [
+            lambda: [put(self.dir / f"{i}.txt") for i in range(5)], idle, idle, idle, idle],
+            on_unchecked=lambda files, missed: (notes.extend(why for _, why in missed),
+                                                rounds_seen.append(len(files))))
+        self.assertEqual(rounds_seen, [2, 2])
+        self.assertEqual(rounds, [["4.txt"]])
+        self.assertIn("另外 3 個", notes[0])
+
+    def setUp(self):
+        super().setUp()
+        rounds_seen.clear()
+
+    def test_no_mutex_means_no_claim(self):
+        kernel32 = mock.Mock()
+        kernel32.CreateMutexW.return_value = None
+        with mock.patch("dlq.watch.ctypes.WinDLL", return_value=kernel32), \
+                mock.patch("dlq.watch.ctypes.get_last_error", return_value=5), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(watch.claim(self.dir / "x"))
+
+    def test_seen_write_failure_is_shown(self):
+        inside = self.dir / "監看"
+        inside.mkdir()
+        (self.appdata / "download-quarantine").write_bytes(b"not a folder")
+        real = watch.watch
+
+        def stop(_):
+            raise KeyboardInterrupt
+
+        with mock.patch("dlq.watch.watch", lambda *a, **k: real(*a, **{**k, "sleep": stop})), \
+                mock.patch("dlq.ui.message_box") as box, contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["watch", "--folder", str(inside)])
+        watch.release(inside)
+        self.assertIn("記不住看過哪些檔案", box.call_args.args[0])
+
+    def test_readme_has_no_broken_lines(self):
+        for name in ("README.md", "README.en.md"):
+            text = (Path(cli.__file__).resolve().parent.parent / name).read_text(encoding="utf-8")
+            self.assertNotIn("\\n", text, name)
+            self.assertNotIn("\\\\", text, name)
+
+
+rounds_seen = []
+
+
+class RestartTests(Base):
+    """不管監看怎麼結束，重啟後最差是重查一次，不能漏查。"""
+
+    def run_until(self, ending, steps, **options):
+        """步驟做完用指定的例外結束（SystemExit＝登出、關機那類，不是按停止）。"""
+        steps = list(steps)
+        found = []
+
+        def sleep(_):
+            if not steps:
+                raise ending
+            steps.pop(0)()
+
+        name = lambda paths: found.extend(p.relative_to(self.dir).as_posix() for p in paths)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                watch.watch(self.dir, lambda p: name([p]), interval=0, sleep=sleep,
+                            on_many=name, **options)
+            except (SystemExit, RuntimeError):
+                pass
+        return found
+
+    def test_killed_after_partial_result_then_more_files(self):
+        for ending in (SystemExit, RuntimeError, KeyboardInterrupt):
+            with self.subTest(ending=ending.__name__):
+                shutil.rmtree(self.dir / "包", True)
+                shutil.rmtree(self.appdata / "download-quarantine", True)
+                log = self.dir / "包/log.txt"
+                steps = [lambda: put(self.dir / "包/a.exe")]
+                steps += [lambda i=i: put(log, b"x" * i) for i in range(1, 6)]
+                first = self.run_until(ending, steps, clock=every(30))
+                self.assertIn("包/a.exe", first)
+                self.assertNotIn("包/log.txt", first)
+                put(self.dir / "包/late.exe")
+                self.assertIn("包/late.exe", run_watch_flat(self.dir))
+
+    def test_restart_during_follow_up_window(self):
+        for ending in (SystemExit, KeyboardInterrupt):
+            with self.subTest(ending=ending.__name__):
+                shutil.rmtree(self.dir / "包", True)
+                shutil.rmtree(self.appdata / "download-quarantine", True)
+                self.assertEqual(self.run_until(
+                    ending, [lambda: put(self.dir / "包/a.exe"), idle, idle]), ["包/a.exe"])
+                put(self.dir / "包/late.exe")
+                self.assertIn("包/late.exe", run_watch_flat(self.dir))
+
+    def test_after_the_window_it_is_remembered(self):
+        self.run_until(SystemExit, [lambda: put(self.dir / "包/a.exe")] + [idle] * 6,
+                       clock=every(200))
+        self.assertEqual(run_watch_flat(self.dir), [])
+
+    def test_old_seen_format_is_still_read(self):
+        put(self.dir / "old.exe")
+        put(self.dir / "舊夾/a.exe")
+        run_watch(self.dir, [])
+        [record] = (self.appdata / "download-quarantine").glob("seen-*.json")
+        record.write_text('{"folder": "x", "names": ["old.exe", "舊夾"]}', encoding="utf-8")
+        put(self.dir / "while_off.exe")
+        self.assertEqual(run_watch_flat(self.dir), ["while_off.exe"])
+
+    def test_json_is_flushed_to_disk(self):
+        with mock.patch("dlq.settings.os.fsync") as fsync:
+            self.assertTrue(settings.save_folder(self.dir))
+        fsync.assert_called_once()
+        self.assertEqual(settings.load_folder(), self.dir)
+
+    def test_first_folder_result_says_more_may_follow(self):
+        steps = [lambda: put(self.dir / "包/a.txt"), idle, idle,
+                 lambda: put(self.dir / "單一.txt"), idle, idle]
+
+        def sleep(_):
+            if not steps:
+                raise KeyboardInterrupt
+            steps.pop(0)()
+
+        real = watch.watch
+        out = io.StringIO()
+        with mock.patch("dlq.watch.watch", lambda *a, **k: real(*a, **{**k, "sleep": sleep})), \
+                contextlib.redirect_stdout(out):
+            cli.main(["watch", "--folder", str(self.dir), "--no-dialog"])
+        watch.release(self.dir)
+        self.assertEqual(out.getvalue().count("可能還在解壓"), 1, out.getvalue())
+
+
+def run_watch_flat(folder):
+    return sorted(name for batch in run_watch(folder, [idle, idle]) for name in batch)
+
+
+class CliWatchTests(Base):
+    def cli_watch(self, folder, steps, *extra):
+        steps = list(steps)
+
+        def sleep(_):
+            if not steps:
+                raise KeyboardInterrupt
+            steps.pop(0)()
+
+        real = watch.watch
+        out = io.StringIO()
+        with mock.patch("dlq.watch.watch", lambda *a, **k: real(*a, **{**k, "sleep": sleep})), \
+                contextlib.redirect_stdout(out):
+            try:
+                cli.main(["watch", "--folder", str(folder), *extra])
+            finally:
+                watch.release(folder)      # 真的程式結束時自然放掉；同一個行程裡要自己放
+        return out.getvalue()
+
+    def test_results_show_relative_path_and_notes(self):
+        def make():
+            put(self.dir / "解壓/1/2/3/4/發票.pdf.exe")
+            put(self.dir / "解壓/1/2/3/4/5/多的.txt")
+
+        with mock.patch("dlq.rules.MAX_ENTRIES", 1):
+            out = self.cli_watch(self.dir, [make, idle, idle], "--no-dialog")
+        self.assertIn("放進原本就有的子資料夾裡的不檢查", out)
+        self.assertIn(os.path.join("檔案：解壓", "1", "2", "3", "4", "發票.pdf.exe"), out)
+        self.assertIn("這些沒有檢查到", out)
+        self.assertIn("解壓（檔案太多，只檢查了前 1 個）", out)
+
+    def test_downloads_first_watch(self):
+        put(self.dir / "old.exe")
+        with mock.patch("dlq.__main__.downloads_folder", return_value=self.dir):
+            out = self.cli_watch(self.dir, [lambda: put(self.dir / "new.exe"), idle, idle],
+                                 "--no-dialog")
+            again = self.cli_watch(self.dir, [idle], "--no-dialog")
+        self.assertNotIn("old.exe", out)
+        self.assertIn("new.exe", out)
+        self.assertIn("原本就有的檔案不會檢查", out)
+        self.assertNotIn("原本就有的檔案不會檢查", again)
+
+    def test_lost_folder_is_shown(self):
+        inside = self.dir / "監看"
+        inside.mkdir()
+        with mock.patch("dlq.ui.message_box") as box:
+            self.cli_watch(inside, [lambda: inside.rename(self.dir / "改名"), idle,
+                                    lambda: (self.dir / "改名").rename(inside)])
+        texts = [c.args[0] for c in box.call_args_list]
+        self.assertEqual(len(texts), 2, texts)
+        self.assertIn("監看的資料夾讀不到，現在沒有在監看", texts[0])
+        self.assertIn("恢復", texts[1])
+
+    def test_sandbox_chooser_shows_relative_path(self):
+        root = real_tk(self)
+        _, chooser = ui.build_window(root, "x", 2, [self.dir / "甲/a.zip", self.dir / "乙/a.zip"],
+                                     print, base=self.dir)
+        self.assertEqual(list(chooser.cget("values")),
+                         [os.path.join("甲", "a.zip"), os.path.join("乙", "a.zip")])
+
+
+class FolderChoiceTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.registry = FakeRegistry()
+        patcher = mock.patch.dict(sys.modules, {"winreg": self.registry})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("DLQ_FOLDER", None)     # Base 的 patch.dict 會還原
+        self.chosen = self.dir / "我的 下載"
+        self.chosen.mkdir()
+
+    def file(self):
+        return self.appdata / "download-quarantine" / "settings.json"
+
+    def test_save_and_load(self):
+        self.assertIsNone(settings.load_folder())
+        self.assertTrue(settings.save_folder(self.chosen))
+        self.assertEqual(settings.load_folder(), self.chosen)
+        self.assertEqual(cli.default_folder(), self.chosen)
+        os.environ["DLQ_FOLDER"] = str(self.dir / "q")
+        self.assertEqual(cli.default_folder(), self.dir / "q")
+        self.assertTrue(settings.save_folder(None))
+        self.assertIsNone(settings.load_folder())
+
+    def test_broken_settings_are_ignored(self):
+        self.file().parent.mkdir(parents=True)
+        for data in [b"", b"{", b"\xff\xfe\x00", b"[]", b'{"folder": 3}', b'{"folder": ""}',
+                     b'{"folder": "relative"}', b'{"folder": "C:\\\\a\\u0000"}', b"[" * 100000]:
+            with self.subTest(data=data[:20]):
+                self.file().write_bytes(data)
+                self.assertIsNone(settings.load_folder())
+
+    def test_write_failure_is_not_fatal(self):
+        (self.appdata / "download-quarantine").write_bytes(b"not a folder")
+        self.assertFalse(settings.save_folder(self.chosen))
+
+    def test_downloads_from_windows_and_fallback(self):
+        self.assertTrue(cli.downloads_folder().is_absolute())
+        with mock.patch.dict(os.environ, {"USERPROFILE": str(self.dir)}), \
+                mock.patch("dlq.__main__.known_folder", side_effect=OSError):
+            self.assertEqual(cli.downloads_folder(), self.dir / "Downloads")
+
+    def test_autostart_command_carries_folder(self):
+        settings.save_folder(self.chosen)
+        self.assertTrue(autostart.command().endswith(
+            f'watch --window --minimized --folder "{self.chosen}"'), autostart.command())
+
+    def test_autostart_command_parses_back(self):
+        import ctypes
+        split = ctypes.windll.shell32.CommandLineToArgvW
+        split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        for folder in [self.chosen, Path("D:\\"), Path(r"D:\我的 資料\下 載")]:
+            with self.subTest(folder=folder):
+                settings.save_folder(folder)
+                count = ctypes.c_int()
+                argv = split(autostart.command(), ctypes.byref(count))
+                self.assertEqual(argv[count.value - 1], str(folder))
+                self.assertEqual(argv[count.value - 2], "--folder")
+
+    def test_old_registration_without_folder_is_still_on(self):
+        old = autostart.command()
+        settings.save_folder(self.chosen)
+        self.registry.values["DownloadQuarantine"] = old
+        self.assertEqual(autostart.state(), "on")
+
+    def test_other_folder_is_stale_and_says_so(self):
+        settings.save_folder(self.chosen)
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        settings.save_folder(self.dir)
+        self.assertEqual(autostart.state(), "stale")
+        self.assertTrue(autostart.other_folder())
+        root = real_tk(self)
+        with mock.patch("dlq.autostart.legacy_task", return_value=False):
+            ui.build_autostart(root)
+        text = " ".join(w.cget("text") for w in root.winfo_children())
+        self.assertIn("資料夾和現在選的不一樣", text)
+
+    def home(self, *choices, picked=""):
+        with mock.patch("dlq.ui.home_window", side_effect=[*choices, None]) as window, \
+                mock.patch("dlq.ui.ask_folder", return_value=picked), \
+                mock.patch("dlq.__main__.downloads_folder", return_value=self.chosen), \
+                mock.patch("dlq.ui.message_box") as box, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([]), 0)
+        return window, box
+
+    def test_home_pick_downloads_and_back(self):
+        window, _ = self.home("downloads")
+        self.assertEqual(settings.load_folder(), self.chosen)
+        self.assertEqual(window.call_args.args[0], self.chosen)
+        self.home("quarantine")
+        self.assertIsNone(settings.load_folder())
+        self.home("pick", picked=self.chosen.as_posix())
+        self.assertEqual(settings.load_folder(), self.chosen)
+        self.home("pick", picked="")                    # 取消不改
+        self.assertEqual(settings.load_folder(), self.chosen)
+        self.assertEqual(self.registry.values, {})      # 沒開自動監看就不寫登錄檔
+
+    def test_home_change_updates_autostart(self):
+        self.registry.values["DownloadQuarantine"] = autostart.command()
+        self.home("downloads")
+        self.assertIn(f'--folder "{self.chosen}"', self.registry.values["DownloadQuarantine"])
+        self.assertEqual(autostart.state(), "on")
+
+    def test_home_save_failure_is_shown(self):
+        (self.appdata / "download-quarantine").write_bytes(b"x")
+        _, box = self.home("downloads")
+        self.assertIn("記不住", box.call_args.args[0])
+
+    def test_home_buttons_show_folder(self):
+        root = real_tk(self)
+        chosen = []
+        with mock.patch("dlq.ui.build_autostart") as auto:
+            buttons = ui.build_home(root, chosen.append, self.chosen)
+        self.assertEqual(buttons[1].cget("text"), "開始監看「我的 下載」")
+        self.assertEqual(auto.call_args.args[1], self.chosen)
+        found = {}
+        todo = [root]
+        while todo:
+            w = todo.pop()
+            todo += w.winfo_children()
+            if w.winfo_class() == "Button":
+                found[w.cget("text")] = w
+        for text in ["選其他資料夾", "監看「下載」", "改回「檢疫區」"]:
+            found[text].invoke()
+        self.assertEqual(chosen, ["pick", "downloads", "quarantine"])
+
+
+class ConsistencyTests(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("DLQ_FOLDER", None)
+
+    def test_settings_with_bom(self):
+        path = self.appdata / "download-quarantine" / "settings.json"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"folder": "C:\\\\x"}', encoding="utf-8-sig")
+        self.assertEqual(settings.load_folder(), Path(r"C:\x"))
+
+    def test_autostart_command_follows_env_like_the_window(self):
+        settings.save_folder(self.dir / "saved")
+        os.environ["DLQ_FOLDER"] = str(self.dir / "env")
+        self.assertTrue(autostart.command().endswith(f'--folder "{cli.default_folder()}"'))
+
+    def test_env_folder_is_validated(self):
+        settings.save_folder(self.dir / "saved")
+        os.environ["DLQ_FOLDER"] = '"C:\\x"'
+        self.assertEqual(cli.default_folder(), Path(r"C:\x"))
+        for bad in ['"C:\\x', 'C:\\a"b', "relative", '""', ""]:
+            with self.subTest(bad=bad):
+                os.environ["DLQ_FOLDER"] = bad
+                self.assertEqual(cli.default_folder(), self.dir / "saved")
+
+    def test_downloads_is_shown_in_chinese(self):
+        downloads = self.dir / "Downloads"
+        with mock.patch("dlq.__main__.downloads_folder", return_value=downloads):
+            self.assertEqual(cli.display_name(downloads), "下載")
+            settings.save_folder(downloads)
+            with mock.patch("dlq.ui.home_window", return_value=None) as home, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                cli.main([])
+        self.assertEqual(home.call_args.args, (downloads, "下載"))
+        root = real_tk(self)
+        with mock.patch("dlq.ui.build_autostart") as auto:
+            buttons = ui.build_home(root, print, downloads, "下載")
+        self.assertEqual(buttons[1].cget("text"), "開始監看「下載」")
+        self.assertEqual(auto.call_args.args[2], "下載")
 
 
 if __name__ == "__main__":

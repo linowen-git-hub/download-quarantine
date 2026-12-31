@@ -11,7 +11,7 @@ from ctypes import wintypes
 
 CLASS = "DownloadQuarantineTray"
 CALLBACK = 0x8000 + 1                       # WM_APP + 1
-ADD, DELETE = 0, 2
+ADD, MODIFY, DELETE = 0, 1, 2
 MOUSE = {0x202: "open", 0x203: "open", 0x205: "menu"}   # 左鍵放開、左鍵雙擊、右鍵放開
 STALE = 3                                   # 秒：過太久的右鍵不再跳選單
 
@@ -174,6 +174,12 @@ class TrayIcon:
             return bool(_api()[1].Shell_NotifyIconW(action, ctypes.byref(self.data)))
         except Exception:
             return False
+
+    def set_tip(self, tip):
+        if self.hwnd:
+            self.data.szTip = clip(tip)
+            if self.shown:
+                self._notify(MODIFY)
 
     def show(self):
         self.wanted = True

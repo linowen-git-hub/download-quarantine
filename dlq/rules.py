@@ -10,6 +10,10 @@ py pyw pyz pyzw rdp xbap appref-ms website theme themepack msu mst ppkg vsto jnl
 ade adp mde accde
 """.split())
 
+# 壓縮檔裡可疑的只有這些程式時，最後的建議換一段說法（判斷等級不變）
+PROGRAM = frozenset("exe msi msix msixbundle appx appxbundle dll".split())
+PROGRAM_WRAPPERS = frozenset("zip 7z rar".split())   # 外層要是這些壓縮檔
+
 # 這些副檔名給特別的說明文字
 EXECUTABLE_REASON = {
     "lnk": "捷徑檔（.lnk），圖示可以偽裝成資料夾或文件，點兩下就執行它指向的程式",
@@ -45,7 +49,13 @@ mp3 mp4 mov avi zip rar 7z
 # 改變文字顯示方向的控制字元（RLO 等）
 BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 # 看起來像空白或完全看不見的字元（一般空白另外用 isspace 判斷）
-INVISIBLE = frozenset("\u115f\u1160\u180e\u200b\u200c\u200d\u2060\u2800\u3164\ufeff\uffa0")
+INVISIBLE = frozenset("\u115f\u1160\u180e\u200b\u200c\u200d\u2060\u2800\u3164\ufeff\uffa0"
+                      "\u00ad\u034f\u2061\u2062\u2063\u2064") | frozenset(
+    map(chr, range(0xE0000, 0xE0080)))
+# 變體選擇符：表情符號常用，只有緊貼副檔名的點（或在副檔名裡）才算看不見字元
+SELECTORS = frozenset(map(chr, range(0xFE00, 0xFE10)))
+# 後面接變體選擇符屬正常寫法、但 Unicode 分類不是「符號」的表情字元
+EMOJI_NOT_SYMBOL = frozenset("\u203c\u2049\u2139\u3030\u303d")
 
 PADDING_RUN = 5                      # 連續幾個空白算「藏副檔名」
 BIG_TOTAL = 1024 ** 3                # 解開後超過 1 GB

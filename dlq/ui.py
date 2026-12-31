@@ -2,6 +2,7 @@
 另有雙擊開啟時的小視窗和監看中的視窗。
 測試時換掉 message_box／result_window／home_window／ask_file，或用 --no-dialog。"""
 import ctypes
+import os
 import time
 from pathlib import Path
 
@@ -53,9 +54,18 @@ def _button(parent, text, command, **options):
 DISABLED = "已在工作管理員停用，請到工作管理員「啟動應用程式」重新啟用。"
 STALE = "自動監看設定已失效（程式可能搬過位置），下次登入不會啟動。"
 MOVED = "自動監看目前指向舊位置的程式（{}），按「更新設定」改成這一份。"
+OTHER = "自動監看登記的資料夾和現在選的不一樣，按「更新設定」改成現在這個。"
 
 
-def build_autostart(parent):
+def folder_name(folder, label=None):
+    """按鈕上顯示的資料夾名稱（太長就截掉）。label：呼叫端給的稱呼。"""
+    if folder is None:
+        return "檢疫區"
+    name = checker.visible(label or folder.name or str(folder))
+    return name if len(name) <= 16 else name[:15] + "…"
+
+
+def build_autostart(parent, folder=None, label=None):
     """「登入時自動監看」勾選框和它的狀態說明。非 Windows 不顯示，回傳 None。"""
     if not autostart.supported():
         return None
@@ -64,11 +74,12 @@ def build_autostart(parent):
     variable = tk.IntVar(parent, value=0)
 
     def refresh():
-        old = None
+        old, other = None, False
         try:
             current = autostart.state()
             if current == "stale":
-                old = autostart.old_target()
+                other = autostart.other_folder()
+                old = None if other else autostart.old_target()
         except Exception:                        # 登錄檔內容怪異也不能讓視窗開不起來
             current = "off"
         variable.set(int(current == "on"))       # 只有下次登入真的會啟動才打勾
@@ -76,7 +87,7 @@ def build_autostart(parent):
         update.pack_forget()
         cancel.pack_forget()
         if current in ("disabled", "stale"):
-            stale = MOVED.format(checker.visible(old)) if old else STALE
+            stale = OTHER if other else MOVED.format(checker.visible(old)) if old else STALE
             note.configure(text=DISABLED if current == "disabled" else stale)
             note.pack(after=box)
             cancel.pack(after=note, pady=4)      # 這兩種狀態勾選框沒打勾，要另外給關掉的方法
@@ -90,7 +101,7 @@ def build_autostart(parent):
             message_box(f"設定沒有成功：{checker.visible(str(e))}", 1)
         refresh()
 
-    box = tk.Checkbutton(parent, text="登入 Windows 時自動開始監看桌面的檢疫區",
+    box = tk.Checkbutton(parent, text=f"登入 Windows 時自動開始監看「{folder_name(folder, label)}」",
                          variable=variable, command=lambda: apply(bool(variable.get())),
                          font=(FONT, 12), pady=8, highlightthickness=3,
                          highlightcolor="#1a5fd0")
@@ -108,8 +119,9 @@ def build_autostart(parent):
     return box
 
 
-def build_home(root, choose):
-    """三個按鈕。按前兩個呼叫 choose("check"／"watch")。回傳按鈕清單。"""
+def build_home(root, choose, folder=None, label=None):
+    """三個主要按鈕加一排選資料夾的按鈕。按了呼叫 choose("check"／"watch"／"pick"／
+    "downloads"／"quarantine")。回傳三個主要按鈕。"""
     import tkinter as tk
 
     root.title("下載檢疫")
@@ -120,11 +132,19 @@ def build_home(root, choose):
     tk.Label(frame, text="收到陌生的壓縮檔，先不要打開。", font=(FONT, 14, "bold")).pack()
     tk.Label(frame, text="先在這裡看看裡面裝了什麼。", font=(FONT, 12)).pack(pady=(2, 12))
     buttons = [_button(frame, "選一個檔案檢查", lambda: choose("check")),
-               _button(frame, "開始監看桌面的檢疫區", lambda: choose("watch")),
+               _button(frame, f"開始監看「{folder_name(folder, label)}」", lambda: choose("watch")),
                _button(frame, "說明", lambda: show_help(root))]
-    for button in buttons:
+    for button in buttons[:2]:
         button.pack(fill="x", pady=5)
-    build_autostart(frame)
+    row = tk.Frame(frame)                     # 換監看的資料夾
+    row.pack(fill="x")
+    for text, value in (("選其他資料夾", "pick"), ("監看「下載」", "downloads"),
+                        ("改回「檢疫區」", "quarantine")):
+        small = _button(row, text, lambda value=value: choose(value))
+        small.configure(font=(FONT, 11), pady=3)
+        small.pack(side="left", expand=True, fill="x", padx=2)
+    buttons[2].pack(fill="x", pady=5)
+    build_autostart(frame, folder, label)
     root.bind("<Escape>", lambda _: root.quit())
     root.protocol("WM_DELETE_WINDOW", root.quit)
     return buttons
@@ -156,8 +176,8 @@ def show_help(parent):
     return top
 
 
-def home_window():
-    """開小視窗等使用者選。回傳 "check"、"watch"，關掉視窗則回傳 None。"""
+def home_window(folder=None, label=None):
+    """開小視窗等使用者選。回傳 build_home 的選項，關掉視窗則回傳 None。"""
     import tkinter as tk
 
     root = tk.Tk()
@@ -168,7 +188,7 @@ def home_window():
         root.quit()
 
     try:
-        build_home(root, choose)[0].focus_force()
+        build_home(root, choose, folder, label)[0].focus_force()
         root.mainloop()
     finally:
         root.destroy()
@@ -189,11 +209,26 @@ def ask_file():
         root.destroy()
 
 
+def ask_folder(initial):
+    """開選資料夾對話框。取消回傳空字串。"""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    set_icon(root)
+    try:
+        return filedialog.askdirectory(parent=root, title="選要監看的資料夾",
+                                       initialdir=str(initial), mustexist=True) or ""
+    finally:
+        root.destroy()
+
+
 class WatchWindow:
     """監看中的視窗。監看迴圈用 sleep 代替 time.sleep，等待時視窗才能回應。
     按最小化會收到右下角通知區；通知區做不到時照舊停在工作列。"""
 
-    def __init__(self, folder, root=None, minimized=False):
+    def __init__(self, folder, root=None, minimized=False, note=""):
         import tkinter as tk
 
         self.stopped = False
@@ -205,10 +240,14 @@ class WatchWindow:
         set_icon(root)
         frame = tk.Frame(root, padx=24, pady=18)
         frame.pack()
-        tk.Label(frame, text="監看中", font=(FONT, 16, "bold")).pack()
+        self.folder = checker.visible(str(folder))
+        self.heading = tk.Label(frame, text="監看中", font=(FONT, 16, "bold"))
+        self.heading.pack()
         tk.Label(frame, font=(FONT, 12), justify="left", wraplength="315p",   # 點數：跟著螢幕縮放
                  text="把收到的檔案放進下面這個資料夾，就會自動檢查：\n\n"
-                      f"{checker.visible(str(folder))}\n\n"
+                      f"{self.folder}\n\n"
+                      "只檢查監看資料夾裡新出現的檔案和新資料夾（例如新下載的壓縮檔、解壓出來的資料夾）；"
+                      "放進原本就有的子資料夾裡的不檢查。\n\n" + (f"{note}\n\n" if note else "") +
                       "按「最小化」會收到右下角通知區，繼續監看；"
                       "點一下那裡的圖示就能叫回來（找不到就按「^」）。\n"
                       "要停止：按下面的「停止監看」，或關掉這個視窗。").pack(pady=12)
@@ -217,7 +256,7 @@ class WatchWindow:
         self.menu = tk.Menu(root, tearoff=0)      # 通知區圖示的右鍵選單
         self.menu.add_command(label="開啟視窗", command=self.restore)
         self.menu.add_command(label="停止監看", command=self.stop)
-        self.tray = TrayIcon(f"下載檢疫：監看中\n{checker.visible(str(folder))}", ICON)
+        self.tray = TrayIcon(f"下載檢疫：監看中\n{self.folder}", ICON)
         root.protocol("WM_DELETE_WINDOW", self.stop)
         root.bind("<Escape>", lambda _: self.stop())
         if minimized:                 # 開機自動啟動：不打擾，直接進通知區
@@ -225,6 +264,13 @@ class WatchWindow:
         else:
             button.focus_force()
         root.update()
+
+    def status(self, lost):
+        """資料夾讀不到時，視窗和通知區都要看得出來現在沒有在監看。"""
+        text = "沒有在監看" if lost else "監看中"
+        self.heading.configure(text=text + ("（資料夾讀不到）" if lost else ""))
+        self.root.title(f"下載檢疫：{text}")
+        self.tray.set_tip(f"下載檢疫：{text}\n{self.folder}")
 
     def _to_tray(self):
         if self.tray.show():          # 圖示放上去了才藏視窗，不然會叫不回來
@@ -305,7 +351,7 @@ def message_box(text, level):
     ctypes.windll.user32.MessageBoxW(None, text, "下載檢疫", ICONS[level] | TOPMOST)
 
 
-def build_window(root, text, level, targets, open_sandbox):
+def build_window(root, text, level, targets, open_sandbox, base=None):
     """在 root 上放結果文字和按鈕。回傳（沙盒按鈕, 選檔下拉選單或 None）。"""
     import tkinter as tk
     from tkinter import scrolledtext, ttk
@@ -324,7 +370,8 @@ def build_window(root, text, level, targets, open_sandbox):
     chooser = None
     if len(targets) > 1:
         chooser = ttk.Combobox(bar, state="readonly", width=30, font=(FONT, 12),
-                               values=[checker.visible(p.name) for p in targets])
+                               values=[checker.visible(os.path.relpath(p.resolve(), base)
+                                                       if base else p.name) for p in targets])
         chooser.current(0)
         chooser.pack(side="left")
 
@@ -343,12 +390,12 @@ def build_window(root, text, level, targets, open_sandbox):
     return button, chooser
 
 
-def result_window(text, level, targets, open_sandbox):
+def result_window(text, level, targets, open_sandbox, base=None):
     import tkinter as tk
 
     root = tk.Tk()
     try:
-        build_window(root, text, level, targets, open_sandbox)
+        build_window(root, text, level, targets, open_sandbox, base)
         root.attributes("-topmost", True)
         root.focus_force()
         root.mainloop()
@@ -356,13 +403,14 @@ def result_window(text, level, targets, open_sandbox):
         root.destroy()
 
 
-def show(text, level, dialog=True, targets=(), open_sandbox=None):
+def show(text, level, dialog=True, targets=(), open_sandbox=None, base=None):
     print(text)   # pythonw 沒有主控台時 print 會自動忽略
     if not dialog:
         return
     if targets:
         try:
-            result_window(text, level, list(targets), open_sandbox)
+            extra = {} if base is None else {"base": base}
+            result_window(text, level, list(targets), open_sandbox, **extra)
             return
         except Exception as e:  # 沒有 tkinter 之類：至少要讓使用者看到結果
             print(f"開不了結果視窗（{type(e).__name__}），改用簡易對話框")

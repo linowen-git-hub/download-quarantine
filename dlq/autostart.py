@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import settings
+
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE = "DownloadQuarantine"
 # 工作管理員把「停用」記在這裡；只讀不寫
@@ -31,9 +33,19 @@ def _targets():
     return [windowless if windowless.is_file() else python, LAUNCHER]
 
 
+def _program():
+    return " ".join([f'"{path}"' for path in _targets()] + [ARGS])
+
+
 def command():
     """登入時要執行的指令。路徑一律加引號（可能有空白或中文）。"""
-    return " ".join([f'"{path}"' for path in _targets()] + [ARGS])
+    folder = settings.chosen_folder()
+    if folder is None:                   # 沒選過：不帶 --folder，執行時用預設的檢疫區
+        return _program()
+    text = os.path.abspath(folder)
+    if text.endswith("\\"):              # D:\ 這種：結尾反斜線會把引號吃掉，要寫兩個
+        text += "\\"
+    return f'{_program()} --folder "{text}"'
 
 
 def _read(path):
@@ -52,8 +64,9 @@ def state():
     line = _read(RUN_KEY)
     if line is None:
         return "off"
-    # Windows 路徑不分大小寫
-    if (not isinstance(line, str) or os.path.normcase(line) != os.path.normcase(command())
+    # Windows 路徑不分大小寫。沒帶 --folder 的舊登記執行時會讀設定檔，一樣有效
+    valid = {os.path.normcase(command()), os.path.normcase(_program())}
+    if (not isinstance(line, str) or os.path.normcase(line) not in valid
             or not all(Path(p).is_file() for p in _targets())):
         return "stale"
     approved = _read(APPROVED_KEY)
@@ -68,10 +81,18 @@ def enabled():
     return state() == "on"
 
 
+def other_folder():
+    """程式位置沒錯，只是登記的監看資料夾和現在選的不一樣。"""
+    line = _read(RUN_KEY)
+    return (isinstance(line, str) and all(Path(p).is_file() for p in _targets())
+            and os.path.normcase(line).startswith(os.path.normcase(_program() + " --folder ")))
+
+
 def old_target():
     """目前設定指向、而且檔案都還在的程式（最後一個加引號的路徑）。檔案不見了回傳 None。"""
     line = _read(RUN_KEY)
-    paths = re.findall(r'"([^"]+)"', line) if isinstance(line, str) else []
+    program = line.split(" --folder ")[0] if isinstance(line, str) else ""
+    paths = re.findall(r'"([^"]+)"', program)
     if paths and all(os.path.isfile(p) for p in paths):
         return paths[-1]
     return None
@@ -83,7 +104,7 @@ def set_enabled(on):
     if on:
         line = command()
         if len(line) > LIMIT:
-            raise OSError("程式放的資料夾路徑太深，Windows 不接受。請把資料夾移到比較淺的地方（例如 C:\\dlq）再試。")
+            raise OSError("程式或監看資料夾的路徑太深，Windows 不接受。請移到比較淺的地方（例如 C:\\dlq）再試。")
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, VALUE, 0, winreg.REG_SZ, line)
         return

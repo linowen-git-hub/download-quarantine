@@ -31,6 +31,6 @@ if ($PSCmdlet.ShouldProcess($name, "註冊登入時啟動的排程（$user）"))
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal `
-        -Settings $settings -Description '下載檢疫：登入時開始監看桌面的檢疫區' -Force | Out-Null
+        -Settings $settings -Description '下載檢疫：登入時開始監看選定的資料夾（預設桌面的檢疫區）' -Force | Out-Null
     Write-Host "已註冊排程：$name（下次登入時啟動）"
 }

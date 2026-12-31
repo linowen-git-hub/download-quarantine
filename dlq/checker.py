@@ -11,6 +11,16 @@ from . import rules
 
 OK, CAUTION, DANGER = 0, 1, 2
 LEVEL_NAME = {CAUTION: "注意", DANGER: "危險"}
+NESTED_REASON = "壓縮檔裡面又包了壓縮檔，裡面那層沒有檢查"
+PROGRAM_ADVICE = (
+    "這個壓縮檔裡有程式，本工具無法判斷它是不是正常軟體。"
+    "如果是別人傳來的，或是別人（客服、IT 部門、銀行、廠商）叫你去下載安裝的"
+    "——不管說是發票、文件、會議軟體還是更新程式——"
+    "都直接刪掉，用你原本就有的電話號碼打給對方確認，不要用訊息裡給的號碼。"
+    "只有你自己本來就打算裝這個軟體，而且是從書籤或你本來就知道的官方網址下載的，"
+    "才考慮使用；不要從搜尋結果點進去下載，有沒有標「贊助」都一樣。"
+    "安裝時出現「不明的發行者」就取消；發行者顯示正確也不代表安全。"
+    "不確定，就刪掉。")
 SEVEN_ZIP = Path(r"C:\Program Files\7-Zip\7z.exe")
 # 網頁裡會讓瀏覽器跑程式的寫法
 SCRIPT = re.compile(
@@ -24,6 +34,7 @@ class Finding:
     level: int
     reason: str
     name: str = ""
+    executable: str = ""          # 原因是「副檔名本身可以執行」時，記那個副檔名
 
 
 @dataclass
@@ -37,8 +48,8 @@ class Result:
     def level(self):
         return max((f.level for f in self.findings), default=OK)
 
-    def add(self, level, reason, name=""):
-        self.findings.append(Finding(level, reason, name))
+    def add(self, level, reason, name="", executable=""):
+        self.findings.append(Finding(level, reason, name, executable))
 
 
 @dataclass
@@ -53,9 +64,23 @@ def _hidden(ch):
     return ch in rules.BIDI or ch in rules.INVISIBLE or unicodedata.category(ch) == "Cc"
 
 
+def _hidden_positions(text):
+    """看不見、會騙眼睛的字元在第幾個位置。"""
+    found = {i for i, c in enumerate(text) if _hidden(c)}
+    for m in re.finditer("[%s]+" % "".join(sorted(rules.SELECTORS)), text):
+        before, after = text[:m.start()][-1:], text[m.end():][:1]
+        base = re.split(r"[\\/]", text[:m.start()])[-1]     # 同一段檔名裡，選擇符之前的部分
+        in_ext = "." in base and not re.search(r"[\\/.]", text[m.end():])
+        emoji = before and (unicodedata.category(before)[0] == "S" or before in rules.EMOJI_NOT_SYMBOL)
+        if before == "." or ((after == "." or in_ext) and not emoji):
+            found.update(range(*m.span()))
+    return found
+
+
 def visible(text):
     """顯示用：把會騙眼睛的字元換成看得見的標記。"""
-    text = "".join("[隱藏字元]" if _hidden(c) else c for c in text)
+    hidden = _hidden_positions(text)
+    text = "".join("[隱藏字元]" if i in hidden else c for i, c in enumerate(text))
     return re.sub(r"\s{%d,}" % rules.PADDING_RUN, "[大量空白]", text)
 
 
@@ -72,7 +97,7 @@ def check_name(result, full, is_dir=False, inside=True):
     base = parts[-1] if parts else ""
     if any(c in rules.BIDI for c in full):
         result.add(DANGER, "檔名藏了改變文字方向的字元，你看到的副檔名是假的", full)
-    elif any(_hidden(c) for c in full):
+    elif _hidden_positions(full):
         result.add(CAUTION, "檔名裡有看不見的字元", full)
     if inside:
         if norm.startswith("/") or re.match(r"[A-Za-z]:", norm) or \
@@ -91,7 +116,7 @@ def check_name(result, full, is_dir=False, inside=True):
     executable = ext in rules.EXECUTABLE
     if executable:
         result.add(DANGER, rules.EXECUTABLE_REASON.get(
-            ext, f"這是可以執行的檔案（.{ext}），點兩下就可能中毒"), full)
+            ext, f"這是可以執行的檔案（.{ext}），點兩下就可能中毒"), full, ext)
         stem = base.rstrip(" .").rsplit(".", 1)[0]
         if _ext(stem) in rules.DECOY:
             result.add(DANGER, f"假裝成 .{_ext(stem)} 檔案，其實是 .{ext}", full)
@@ -100,10 +125,10 @@ def check_name(result, full, is_dir=False, inside=True):
     elif ext in rules.RISKY:
         result.add(CAUTION, rules.RISKY[ext], full)
     if inside and ext in rules.ARCHIVE:
-        result.add(CAUTION, "壓縮檔裡面又包了壓縮檔，裡面那層沒有檢查", full)
+        result.add(CAUTION, NESTED_REASON, full)
     run = longest = 0
     for c in base:
-        run = run + 1 if c.isspace() or c in rules.INVISIBLE else 0
+        run = run + 1 if c.isspace() or c in rules.INVISIBLE or c in rules.SELECTORS else 0
         longest = max(longest, run)
     if longest >= rules.PADDING_RUN and "." in base:
         result.add(DANGER if executable else CAUTION, "檔名塞了大量空白，想把真正的副檔名推到看不見", full)
@@ -294,6 +319,21 @@ def check(path, seven_zip=SEVEN_ZIP):
     return result
 
 
+def program_advice_applies(result):
+    """最後的建議要不要改用「壓縮檔裡有程式」那一段。只換文字，不影響判斷等級。
+
+    本工具分不出程式是不是正常軟體，所以不猜。全部符合才換：
+    - 外層是 .zip／.7z／.rar，而且讀得到清單。
+    - 有「危險」原因，而且每一條都只是 rules.PROGRAM 這些副檔名「本身可以執行」。
+    - 「注意」原因只能是「裡面又包了壓縮檔」。
+    """
+    if not result.listed or _ext(result.path.name) not in rules.PROGRAM_WRAPPERS:
+        return False
+    dangers = [f for f in result.findings if f.level == DANGER]
+    return bool(dangers) and all(f.executable in rules.PROGRAM for f in dangers) and \
+        all(f.reason == NESTED_REASON for f in result.findings if f.level == CAUTION)
+
+
 def report(result, per_reason=3):
     """給一般使用者看的文字。"""
     title = {OK: "清單上沒有發現可疑的地方", CAUTION: "注意：先不要打開",
@@ -317,6 +357,8 @@ def report(result, per_reason=3):
         if not result.listed:
             lines.append("這不是壓縮檔，只檢查了檔名，沒有看內容。")
         lines.append("這不代表安全。本工具不是防毒，不確定來源就不要打開。")
+    elif program_advice_applies(result):
+        lines.append(PROGRAM_ADVICE)
     else:
         lines.append("不確定是誰傳的，就直接刪掉，並向傳的人用電話確認。")
     return "\n".join(lines)
