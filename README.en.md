@@ -130,6 +130,15 @@ It should report danger (危險). Delete `demo.zip` afterwards.
 python -m unittest -v
 ```
 
+## Changelog
+
+| Date | Version | Changes | Not yet |
+|---|---|---|---|
+| 2026-12-31 | v1.0.0 (915ec73) | Downloadable Windows build: double-click window, drag files onto the program to check them, watch at sign-in (checkbox), icon, build script and third-party notices | macOS build; code signing (Windows shows a warning on first launch) |
+| 2026-12-31 | Initial (5d34e5c) | List suspicious files in archives without extracting; open in Windows Sandbox | — |
+
+Revert: `git revert 915ec73`
+
 ## License
 
 [MIT](LICENSE)
